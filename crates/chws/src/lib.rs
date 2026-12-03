@@ -34,7 +34,8 @@ pub mod tensor;
 pub use backend::{Backend, OpenOptions, Session};
 pub use device::{Accelerator, DeviceRequest, Kind, Os, Platform, UnknownDevice, plan};
 pub use format::{
-    Choice, Format, Machine, NoOffer, Offer, Opened, Precision, Ranking, Rule, choose, open_best,
+    Choice, DEFAULT_RULES, Format, Machine, NoOffer, Offer, Opened, Precision, Ranking, Rule,
+    choose, open_best,
 };
 pub use probe::{Hardware, Presence, Vendor};
 pub use select::{Attempt, Outcome, Selection, select};

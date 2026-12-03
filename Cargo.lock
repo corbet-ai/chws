@@ -138,7 +138,9 @@ dependencies = [
 name = "cnnx"
 version = "0.0.0"
 dependencies = [
+ "cggf",
  "chws",
+ "cmlx",
  "half",
  "ort",
 ]

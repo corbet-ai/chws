@@ -41,7 +41,11 @@ static F16: Pack = Pack {
 };
 
 fn model(pack: &Pack) -> PathBuf {
-    let store = Store::at(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models"));
+    // `CHWS_MODELS` lets CI keep the files in a persistent cache.
+    let dir = std::env::var_os("CHWS_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models"));
+    let store = Store::at(dir);
     if !store.is_cached(pack) {
         // The one explicit fetch of the test run; cached from then on.
         store.fetch(pack).unwrap_or_else(|e| panic!("{e}"));

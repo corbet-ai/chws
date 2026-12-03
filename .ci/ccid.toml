@@ -1,0 +1,37 @@
+schema = 1
+project = "chws"
+
+[checks.verify]
+kind = "commands"
+commands = [["bash", ".ci/verify.sh"]]
+cache_tools = [["rustc", "-vV"], ["cargo", "--version"], ["git", "--version"], ["cmake", "--version"], ["pkg-config", "--version"]]
+cache_env = ["LIBCLANG_PATH", "PKG_CONFIG_PATH", "NIX_CFLAGS_COMPILE", "NIX_LDFLAGS", "LD_LIBRARY_PATH", "CHWS_MODELS"]
+cache_outputs = ["dependency-metadata.json"]
+
+[checks.advisories]
+kind = "commands"
+commands = [["cargo", "deny", "--locked", "check", "advisories"]]
+
+[render]
+render_schema = 2
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+events = ["push", "manual"]
+checks = ["verify", "advisories"]
+workflow = "ci"
+command = ["bash", ".ci/run-cached.sh"]
+
+[jobs.verify-pr]
+scheduler = "forgejo"
+runs_on = "linux"
+events = ["pull_request"]
+checks = ["verify", "advisories"]
+workflow = "pr"
+command = ["bash", ".ci/run-cached.sh"]
+
+[check_shell]
+
+[security]
+dependencies = "cargo-deny"
