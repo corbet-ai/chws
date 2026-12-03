@@ -1,0 +1,18 @@
+[package]
+name = "chws"
+description = "Hardware selector for local models: probing, device selection with fallback, format selection, model store, conformance kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Nothing is fetched by default and the crate builds for wasm32. An application
+# that downloads model files enables this (ureq + rustls).
+download = ["dep:ureq"]
+
+[dependencies]
+sha2.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
