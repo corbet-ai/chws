@@ -153,6 +153,49 @@ pub fn compare(got: &Tensor, want: &Tensor, tol: Tolerance) -> Result<Agreement,
     Ok(Agreement { cosine, max_abs })
 }
 
+/// Compare along the first dimension: every row of `got` against the same row
+/// of `want`, each by [`compare`]. The answer holds the least cosine and the
+/// largest difference over the rows, and an error names the first bad row. A
+/// batch judged as one flattened tensor hides one wrong row among right ones.
+/// A tensor with no dimension (a scalar) is compared as one row.
+pub fn compare_rows(got: &Tensor, want: &Tensor, tol: Tolerance) -> Result<Agreement, String> {
+    if got.shape != want.shape {
+        return Err(format!("shape {:?} instead of {:?}", got.shape, want.shape));
+    }
+    let rows = got.shape.first().copied().unwrap_or(1);
+    if rows <= 1 {
+        return compare(got, want, tol);
+    }
+    let row = |t: &Tensor, i: usize| -> Tensor {
+        let n = t.data.len() / rows;
+        let data = match &t.data {
+            Data::F32(v) => Data::F32(v[i * n..(i + 1) * n].to_vec()),
+            Data::F16(v) => Data::F16(v[i * n..(i + 1) * n].to_vec()),
+            Data::I64(v) => Data::I64(v[i * n..(i + 1) * n].to_vec()),
+            Data::I32(v) => Data::I32(v[i * n..(i + 1) * n].to_vec()),
+            Data::U8(v) => Data::U8(v[i * n..(i + 1) * n].to_vec()),
+            Data::Bool(v) => Data::Bool(v[i * n..(i + 1) * n].to_vec()),
+        };
+        Tensor {
+            shape: t.shape[1..].to_vec(),
+            data,
+        }
+    };
+    if got.dtype() != want.dtype() {
+        return Err(format!("type {} instead of {}", got.dtype(), want.dtype()));
+    }
+    let mut agg = Agreement {
+        cosine: 1.0,
+        max_abs: 0.0,
+    };
+    for i in 0..rows {
+        let a = compare(&row(got, i), &row(want, i), tol).map_err(|e| format!("row {i}: {e}"))?;
+        agg.cosine = agg.cosine.min(a.cosine);
+        agg.max_abs = agg.max_abs.max(a.max_abs);
+    }
+    Ok(agg)
+}
+
 fn run_case(s: &dyn Session, c: &Spec) -> Result<Vec<(String, Tensor)>, String> {
     let inputs = named_refs(&c.inputs);
     let want: Vec<&str> = c.outputs.iter().map(String::as_str).collect();
@@ -257,6 +300,9 @@ pub type Relation = Arc<dyn Fn(&Outputs<'_>) -> Result<(), String> + Send + Sync
 pub enum Expect {
     /// Equal to a recording: floats by [`Tolerance`], integers exactly.
     Recorded(Tensor),
+    /// Like `Recorded`, but judged row by row along the first dimension
+    /// ([`compare_rows`]): the worst row must meet the bar.
+    RecordedRows(Tensor),
     /// Integers within `max_abs` of a recording (a frame count one off after
     /// another device rounds).
     IntWithin { want: Tensor, max_abs: i64 },
@@ -271,6 +317,7 @@ impl Expect {
     fn check(&self, got: &Tensor, tol: Tolerance) -> Result<Option<Agreement>, String> {
         match self {
             Expect::Recorded(want) => compare(got, want, tol).map(Some),
+            Expect::RecordedRows(want) => compare_rows(got, want, tol).map(Some),
             Expect::IntWithin { want, max_abs } => compare_int(got, want, *max_abs).map(|_| None),
             Expect::NotSilent { min_peak } => {
                 let v = floats(got).ok_or("not a floating-point tensor")?;
@@ -1202,5 +1249,91 @@ mod tests {
         let s: Spec = cases().remove(0).into();
         assert_eq!(s.across, Across::AllOutputs);
         assert!(matches!(s.expect[0].1, Expect::Recorded(_)));
+    }
+
+    #[test]
+    fn a_batch_is_judged_by_its_worst_row() {
+        // Three right rows and one rotated row: flattened, the cosine hides it.
+        let good = [1.0f32, 0.0, 0.0, 0.0];
+        let mut w = Vec::new();
+        for _ in 0..4 {
+            w.extend_from_slice(&good);
+        }
+        let want = Tensor::f32(vec![4, 4], w.clone()).unwrap();
+        let mut g = w;
+        g[12..16].copy_from_slice(&[0.8, 0.6, 0.0, 0.0]); // row 3 at cosine 0.8
+        let got = Tensor::f32(vec![4, 4], g).unwrap();
+        let tol = Tolerance {
+            min_cosine: 0.95,
+            max_abs: None,
+        };
+        assert!(
+            compare(&got, &want, tol).is_ok(),
+            "the flattened batch passes"
+        );
+        let e = compare_rows(&got, &want, tol).unwrap_err();
+        assert!(e.starts_with("row 3: cosine 0.80000"), "{e}");
+        let ok = compare_rows(
+            &got,
+            &want,
+            Tolerance {
+                min_cosine: 0.7,
+                max_abs: None,
+            },
+        )
+        .unwrap();
+        assert!((ok.cosine - 0.8).abs() < 1e-6, "{ok:?}");
+        assert!((ok.max_abs - 0.6).abs() < 1e-6);
+        // As an expectation, in a check and across devices.
+        let spec = Spec::new("batch", vec![]).expect("y", Expect::RecordedRows(want.clone()));
+        let _ = spec; // checked below against a session that returns `got`
+        assert!(compare_rows(&want, &want, tol).is_ok());
+        let one = Tensor::f32(vec![4], good.to_vec()).unwrap();
+        assert!(
+            compare_rows(&one, &one, tol).is_ok(),
+            "one dimension is one row set"
+        );
+        assert!(
+            compare_rows(&one, &want, tol)
+                .unwrap_err()
+                .contains("shape")
+        );
+    }
+
+    #[test]
+    fn recorded_rows_makes_check_specs_report_the_worst_row() {
+        struct Rows(Vec<f32>);
+        impl Session for Rows {
+            fn inputs(&self) -> Vec<TensorInfo> {
+                vec![]
+            }
+            fn outputs(&self) -> Vec<TensorInfo> {
+                vec![]
+            }
+            fn run(
+                &self,
+                _i: &[(&str, &Tensor)],
+                _o: &[&str],
+            ) -> Result<Vec<(String, Tensor)>, String> {
+                Ok(vec![(
+                    "y".into(),
+                    Tensor::f32(vec![2, 2], self.0.clone()).unwrap(),
+                )])
+            }
+        }
+        let want = Tensor::f32(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]).unwrap();
+        let tol = Tolerance {
+            min_cosine: 0.85,
+            max_abs: None,
+        };
+        let mk = |e: Expect| Spec::new("b", vec![]).expect("y", e);
+        let bad = Rows(vec![1.0, 0.0, 0.6, 0.8]);
+        // Whole-batch cosine is 0.9: passes the bar of 0.85; row 1 (0.8) does not.
+        assert!(check_specs(&bad, &[mk(Expect::Recorded(want.clone()))], tol).is_ok());
+        let e = check_specs(&bad, &[mk(Expect::RecordedRows(want.clone()))], tol).unwrap_err();
+        assert!(e.contains("y: row 1: cosine 0.80000"), "{e}");
+        let good = Rows(vec![1.0, 0.0, 0.0, 1.0]);
+        let ok = check_specs(&good, &[mk(Expect::RecordedRows(want))], tol).unwrap();
+        assert!(ok.contains("cosine 1.00000"), "{ok}");
     }
 }

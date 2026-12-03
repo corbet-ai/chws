@@ -35,11 +35,13 @@ chws
   store        Pack { id, base_url, files: [FileSpec { name, url_path, sha256, size }], licence }
                Store::at(dir) / Store::for_app(app, env names)   is_cached, locate, verify, fetch
                Pack::{dir_in, is_cached_in, locate_in, verify_in, fetch_in}(cache_dir)
+               pack id "." = the files lie directly in the store root; fetch creates the root
   conformance  Case { inputs, outputs, expected }   Tolerance { min_cosine, max_abs }
                verifier(cases, tol)  (the canary select runs)    agree_across_devices(...)
                run_suite(backend, platform, model, opts, cases, tol) -> SuiteReport
                Spec { inputs, expect: [(output, Expect)], relations }  the general form of a Case:
-                 Expect::{Recorded, IntWithin{want, max_abs}, NotSilent{min_peak}, Check(fn)}
+                 Expect::{Recorded, RecordedRows(batch, worst row counts), IntWithin{want, max_abs},
+                          NotSilent{min_peak}, Check(fn)}   compare_rows(got, want, tol)
                  spec_verifier, check_specs, agree_across_devices_specs, run_suite_specs
 ```
 
@@ -121,6 +123,14 @@ bound, a noisy output is only sanity-checked on the device, a relation is
 checked on the device's own outputs. A `Case` converts (`Spec::from`) and keeps
 its meaning (`Across::AllOutputs`). `compare_int` is the integer comparison on
 its own.
+
+### Batches and the environment name
+
+`Expect::RecordedRows` (and `compare_rows`) judge a batch row by row along the
+first dimension, so one wrong text among right ones is not hidden by the cosine
+of the flattened batch; the error names the row. `cnnx::set_environment_name(
+"cmbd")` names the process-wide ONNX Runtime environment (logs and profiles
+only; default `chws`); it must come before the first open and is an `Err` after.
 
 ### `Session::run_owned`
 

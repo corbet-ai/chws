@@ -37,7 +37,8 @@ pub struct FileSpec {
 /// A model in the form a library loads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pack {
-    /// Directory name in the store.
+    /// Directory name in the store, relative to the store root. `"."` puts the
+    /// files directly in the root (a cache that is itself the model directory).
     pub id: &'static str,
     /// Where the files come from: an official, pinned revision (`https://`).
     pub base_url: &'static str,
@@ -238,6 +239,10 @@ impl Store {
     pub fn fetch_from(&self, pack: &Pack, source: &dyn Source) -> Result<PathBuf, StoreError> {
         let dl = |s: String| StoreError::Download(s);
         pack.check_declaration().map_err(dl)?;
+        // The root first: a pack id of "." is the root itself, and
+        // `create_dir_all("<root>/.")` fails when `<root>` does not exist.
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| dl(format!("{}: {e}", self.root.display())))?;
         let dir = self.dir(pack);
         std::fs::create_dir_all(&dir).map_err(|e| dl(format!("{}: {e}", dir.display())))?;
         for f in pack.files {
@@ -569,5 +574,24 @@ mod tests {
         assert_eq!(pack.locate_in(&c).unwrap(), pack.dir_in(&c));
         assert_eq!(pack.dir_in(&c), Store::at(&c).dir(&pack));
         pack.verify_in(&c).unwrap();
+    }
+
+    #[test]
+    fn a_pack_with_the_id_dot_lives_in_the_store_root_which_is_created() {
+        let (mut pack, src) = pack_with_real_hashes();
+        pack.id = ".";
+        pack.check_declaration().unwrap();
+        let root = tmp("dot").join("not/yet/there");
+        let s = Store::at(&root);
+        assert!(!root.exists());
+        assert!(!s.is_cached(&pack));
+        let dir = s.fetch_from(&pack, &src).unwrap();
+        assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(root.join("sub/b.bin")).unwrap(), b"zz");
+        assert!(s.is_cached(&pack));
+        assert_eq!(s.locate(&pack).unwrap(), dir);
+        assert_eq!(s.path(&pack, "a.bin"), root.join("./a.bin"));
+        s.verify(&pack).unwrap();
+        assert!(pack.is_cached_in(&root));
     }
 }

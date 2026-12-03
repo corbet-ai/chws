@@ -42,6 +42,27 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+static ENV_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Name the process-wide ONNX Runtime environment (it appears in the runtime's
+/// logs and profiles; the default is `chws`). Call before the first model is
+/// opened; afterwards, or when a different name was already set, it is an
+/// `Err` and nothing changes.
+pub fn set_environment_name(name: &'static str) -> Result<(), String> {
+    if ENV.get().is_some() {
+        return Err(
+            "the ONNX Runtime environment already exists; name it before the first open".into(),
+        );
+    }
+    match ENV_NAME.set(name) {
+        Ok(()) => Ok(()),
+        Err(_) if ENV_NAME.get() == Some(&name) => Ok(()),
+        Err(_) => Err(format!(
+            "the environment is already named {:?}",
+            ENV_NAME.get().unwrap()
+        )),
+    }
+}
 
 /// ONNX Runtime allows one environment per process; cnnx creates it on first
 /// use. An application that creates its own `ort` environment first must do
@@ -49,7 +70,7 @@ static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::
 fn env() -> Result<&'static ort::environment::Environment, String> {
     ENV.get_or_init(|| {
         ort::environment::init()
-            .with_name("chws")
+            .with_name(ENV_NAME.get().copied().unwrap_or("chws"))
             .with_telemetry(false)
             .build()
             .map_err(|e| e.to_string())
