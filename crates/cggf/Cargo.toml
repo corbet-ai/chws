@@ -1,5 +1,6 @@
 [package]
 name = "cggf"
+description = "chws back end for GGUF: llama.cpp (ggml) through the llama-cpp-2 crate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,5 +8,21 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Without `llama` the crate builds anywhere with no C++ toolchain and says that
+# no accelerator is available, so the format rules skip GGUF. With it, ggml is
+# compiled from source by cmake (needs cmake, a C++ compiler and libclang for
+# bindgen; see docs/BACKENDS.md). One more feature per GPU method, as in cnnx.
+default = []
+llama = ["dep:llama-cpp-2"]
+vulkan = ["llama", "llama-cpp-2/vulkan"]
+cuda = ["llama", "llama-cpp-2/cuda"]
+rocm = ["llama", "llama-cpp-2/rocm"]
+metal = ["llama", "llama-cpp-2/metal"]
+
 [dependencies]
 chws.workspace = true
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["openmp"], optional = true }
+
+[dev-dependencies]
+chws = { workspace = true, features = ["download"] }

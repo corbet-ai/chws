@@ -155,7 +155,8 @@ pub struct Machine {
 impl Machine {
     /// Ask every back end what it can reach: an accelerator counts when the
     /// back end has code for it, the build has it, and the machine does not
-    /// plainly lack the hardware.
+    /// plainly lack the hardware. A back end that reaches nothing is left out,
+    /// so its format is rejected with "no back end is built in".
     pub fn detect(platform: Platform, hardware: Hardware, backends: &[&dyn Backend]) -> Machine {
         let order = plan(DeviceRequest::Auto, platform);
         let reach = backends
@@ -173,6 +174,8 @@ impl Machine {
                     })
                     .collect(),
             })
+            // A back end that reaches nothing here is not a back end here.
+            .filter(|r: &Reach| !r.accelerators.is_empty())
             .collect();
         Machine {
             platform,
@@ -893,6 +896,14 @@ mod tests {
         assert_eq!(m.reach[0].format, Format::Onnx);
         // CUDA's hardware is absent; Vulkan is not built in the fake.
         assert_eq!(m.reach[0].accelerators, [WebGpu, Cpu]);
+    }
+
+    #[test]
+    fn a_back_end_that_reaches_nothing_is_left_out() {
+        let mut gguf = FakeBackend::new(&[]);
+        gguf.format = Format::Gguf;
+        let m = Machine::detect(LINUX, hw(8, None, false), &[&gguf]);
+        assert!(m.reach.is_empty());
     }
 
     #[test]
