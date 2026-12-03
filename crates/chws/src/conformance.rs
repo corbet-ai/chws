@@ -25,6 +25,7 @@ use crate::probe::Presence;
 use crate::tensor::{Data, Tensor, named_refs};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// One input and, when known, the outputs it must give.
 #[derive(Clone, Debug)]
@@ -152,7 +153,7 @@ pub fn compare(got: &Tensor, want: &Tensor, tol: Tolerance) -> Result<Agreement,
     Ok(Agreement { cosine, max_abs })
 }
 
-fn run_case(s: &dyn Session, c: &Case) -> Result<Vec<(String, Tensor)>, String> {
+fn run_case(s: &dyn Session, c: &Spec) -> Result<Vec<(String, Tensor)>, String> {
     let inputs = named_refs(&c.inputs);
     let want: Vec<&str> = c.outputs.iter().map(String::as_str).collect();
     s.run(&inputs, &want)
@@ -165,25 +166,7 @@ fn find<'a>(outs: &'a [(String, Tensor)], name: &str) -> Option<&'a Tensor> {
 /// Run every case on `s` and compare with the recorded outputs. `Ok` carries a
 /// one-line summary, `Err` the reason for refusal.
 pub fn check_session(s: &dyn Session, cases: &[Case], tol: Tolerance) -> Result<String, String> {
-    let (mut min_cos, mut max_abs) = (1f32, 0f32);
-    for c in cases {
-        let outs = run_case(s, c).map_err(|e| format!("{}: {e}", c.name))?;
-        for (n, t) in &outs {
-            if floats(t).is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
-                return Err(format!("{}: output {n} is not finite", c.name));
-            }
-        }
-        for (n, want) in &c.expected {
-            let got = find(&outs, n).ok_or_else(|| format!("{}: no output {n}", c.name))?;
-            let a = compare(got, want, tol).map_err(|e| format!("{}: {n}: {e}", c.name))?;
-            min_cos = min_cos.min(a.cosine);
-            max_abs = max_abs.max(a.max_abs);
-        }
-    }
-    Ok(format!(
-        "{} cases, cosine {min_cos:.5}, largest difference {max_abs:.2e}",
-        cases.len()
-    ))
+    check_specs(s, &specs_of(cases), tol)
 }
 
 /// The canary for [`crate::select::select`]: [`check_session`] over `cases`.
@@ -191,7 +174,256 @@ pub fn verifier<'a>(
     cases: &'a [Case],
     tol: Tolerance,
 ) -> impl Fn(&dyn Session) -> Result<String, String> + 'a {
-    move |s| check_session(s, cases, tol)
+    let specs = specs_of(cases);
+    move |s| check_specs(s, &specs, tol)
+}
+
+/// [`verifier`] over [`Spec`]s.
+pub fn spec_verifier(
+    specs: Vec<Spec>,
+    tol: Tolerance,
+) -> impl Fn(&dyn Session) -> Result<String, String> {
+    move |s| check_specs(s, &specs, tol)
+}
+
+fn specs_of(cases: &[Case]) -> Vec<Spec> {
+    cases.iter().cloned().map(Spec::from).collect()
+}
+
+/// Run every spec on `s`: all float outputs must be finite, every expectation
+/// and relation must hold. `Ok` is a one-line summary.
+pub fn check_specs(s: &dyn Session, specs: &[Spec], tol: Tolerance) -> Result<String, String> {
+    let (mut min_cos, mut max_abs) = (1f32, 0f32);
+    for c in specs {
+        let outs = run_case(s, c).map_err(|e| format!("{}: {e}", c.name))?;
+        for (n, t) in &outs {
+            if floats(t).is_some_and(|v| v.iter().any(|x| !x.is_finite())) {
+                return Err(format!("{}: output {n} is not finite", c.name));
+            }
+        }
+        for (n, e) in &c.expect {
+            let got = find(&outs, n).ok_or_else(|| format!("{}: no output {n}", c.name))?;
+            if let Some(a) = e
+                .check(got, tol)
+                .map_err(|e| format!("{}: {n}: {e}", c.name))?
+            {
+                min_cos = min_cos.min(a.cosine);
+                max_abs = max_abs.max(a.max_abs);
+            }
+        }
+        for (rn, r) in &c.relations {
+            r(&Outputs(&outs)).map_err(|e| format!("{}: {rn}: {e}", c.name))?;
+        }
+    }
+    Ok(format!(
+        "{} cases, cosine {min_cos:.5}, largest difference {max_abs:.2e}",
+        specs.len()
+    ))
+}
+
+/// How a device's outputs are compared with the CPU's in
+/// [`agree_across_devices_specs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Across {
+    /// Every output the CPU returns must agree (what a [`Case`] means).
+    AllOutputs,
+    /// Only the outputs named in `expect` are compared with the CPU, each as
+    /// its expectation says (an integer bound stays a bound, a noisy output is
+    /// only sanity-checked on the device, relations are checked on the device).
+    Declared,
+}
+
+/// The outputs of one run, for relations.
+pub struct Outputs<'a>(pub &'a [(String, Tensor)]);
+
+impl Outputs<'_> {
+    pub fn get(&self, name: &str) -> Option<&Tensor> {
+        find(self.0, name)
+    }
+
+    /// The output or a readable error.
+    pub fn require(&self, name: &str) -> Result<&Tensor, String> {
+        self.get(name).ok_or_else(|| format!("no output {name}"))
+    }
+}
+
+/// A check over a single output tensor.
+pub type OutputCheck = Arc<dyn Fn(&Tensor) -> Result<(), String> + Send + Sync>;
+/// A check over several outputs of one run (a count relation).
+pub type Relation = Arc<dyn Fn(&Outputs<'_>) -> Result<(), String> + Send + Sync>;
+
+/// What one named output must satisfy.
+#[derive(Clone)]
+pub enum Expect {
+    /// Equal to a recording: floats by [`Tolerance`], integers exactly.
+    Recorded(Tensor),
+    /// Integers within `max_abs` of a recording (a frame count one off after
+    /// another device rounds).
+    IntWithin { want: Tensor, max_abs: i64 },
+    /// Floats finite, with at least one value of magnitude `min_peak`
+    /// (not silent). No recording needed: for noisy outputs.
+    NotSilent { min_peak: f32 },
+    /// Any check the library writes.
+    Check(OutputCheck),
+}
+
+impl Expect {
+    fn check(&self, got: &Tensor, tol: Tolerance) -> Result<Option<Agreement>, String> {
+        match self {
+            Expect::Recorded(want) => compare(got, want, tol).map(Some),
+            Expect::IntWithin { want, max_abs } => compare_int(got, want, *max_abs).map(|_| None),
+            Expect::NotSilent { min_peak } => {
+                let v = floats(got).ok_or("not a floating-point tensor")?;
+                if v.iter().any(|x| !x.is_finite()) {
+                    return Err("not finite".into());
+                }
+                let peak = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+                if peak < *min_peak {
+                    return Err(format!("silent: peak {peak} below {min_peak}"));
+                }
+                Ok(None)
+            }
+            Expect::Check(f) => f(got).map(|_| None),
+        }
+    }
+}
+
+/// Integers within `max_abs` of each other: same shape, same integer type,
+/// every difference at most `max_abs`. Returns the largest difference.
+pub fn compare_int(got: &Tensor, want: &Tensor, max_abs: i64) -> Result<i64, String> {
+    if got.shape != want.shape {
+        return Err(format!("shape {:?} instead of {:?}", got.shape, want.shape));
+    }
+    let wide = |t: &Tensor| -> Option<Vec<i64>> {
+        match &t.data {
+            Data::I64(v) => Some(v.clone()),
+            Data::I32(v) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            Data::U8(v) => Some(v.iter().map(|&x| i64::from(x)).collect()),
+            _ => None,
+        }
+    };
+    if got.dtype() != want.dtype() {
+        return Err(format!("type {} instead of {}", got.dtype(), want.dtype()));
+    }
+    let (Some(a), Some(b)) = (wide(got), wide(want)) else {
+        return Err(format!("{} is not an integer type", got.dtype()));
+    };
+    let worst = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .max()
+        .unwrap_or(0);
+    if worst > max_abs {
+        Err(format!("integers differ by {worst}, allowed {max_abs}"))
+    } else {
+        Ok(worst)
+    }
+}
+
+/// One run with named checks that need not be "equal to a recording": the
+/// general form of a [`Case`].
+#[derive(Clone)]
+pub struct Spec {
+    pub name: String,
+    pub inputs: Vec<(String, Tensor)>,
+    /// Output names to request; empty means all.
+    pub outputs: Vec<String>,
+    pub expect: Vec<(String, Expect)>,
+    /// Named relations between outputs, for example the number of samples
+    /// against the sum of the durations.
+    pub relations: Vec<(String, Relation)>,
+    pub across: Across,
+}
+
+impl Spec {
+    pub fn new(name: impl Into<String>, inputs: Vec<(String, Tensor)>) -> Spec {
+        Spec {
+            name: name.into(),
+            inputs,
+            outputs: vec![],
+            expect: vec![],
+            relations: vec![],
+            across: Across::Declared,
+        }
+    }
+
+    pub fn expect(mut self, output: &str, e: Expect) -> Spec {
+        self.expect.push((output.to_string(), e));
+        self
+    }
+
+    pub fn relation(
+        mut self,
+        name: &str,
+        f: impl Fn(&Outputs<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Spec {
+        self.relations.push((name.to_string(), Arc::new(f)));
+        self
+    }
+}
+
+impl From<Case> for Spec {
+    fn from(c: Case) -> Spec {
+        Spec {
+            name: c.name,
+            inputs: c.inputs,
+            outputs: c.outputs,
+            expect: c
+                .expected
+                .into_iter()
+                .map(|(n, t)| (n, Expect::Recorded(t)))
+                .collect(),
+            relations: vec![],
+            across: Across::AllOutputs,
+        }
+    }
+}
+
+/// Compare a device's outputs with the CPU's for one spec.
+fn across(
+    c: &Spec,
+    cpu: &[(String, Tensor)],
+    dev: &[(String, Tensor)],
+    tol: Tolerance,
+) -> Result<Agreement, String> {
+    let mut agg = Agreement {
+        cosine: 1.0,
+        max_abs: 0.0,
+    };
+    let mut take = |a: Agreement| {
+        agg.cosine = agg.cosine.min(a.cosine);
+        agg.max_abs = agg.max_abs.max(a.max_abs);
+    };
+    match c.across {
+        Across::AllOutputs => {
+            for (n, w) in cpu {
+                let g = find(dev, n).ok_or_else(|| format!("no output {n}"))?;
+                take(compare(g, w, tol).map_err(|e| format!("{n}: {e}"))?);
+            }
+        }
+        Across::Declared => {
+            for (n, e) in &c.expect {
+                let g = find(dev, n).ok_or_else(|| format!("no output {n}"))?;
+                let w = find(cpu, n).ok_or_else(|| format!("the cpu returned no output {n}"))?;
+                match e {
+                    Expect::Recorded(_) => {
+                        take(compare(g, w, tol).map_err(|e| format!("{n}: {e}"))?)
+                    }
+                    Expect::IntWithin { max_abs, .. } => {
+                        compare_int(g, w, *max_abs).map_err(|e| format!("{n}: {e}"))?;
+                    }
+                    other => {
+                        other.check(g, tol).map_err(|e| format!("{n}: {e}"))?;
+                    }
+                }
+            }
+            for (rn, r) in &c.relations {
+                r(&Outputs(dev)).map_err(|e| format!("{rn}: {e}"))?;
+            }
+        }
+    }
+    Ok(agg)
 }
 
 /// What one accelerator did in [`agree_across_devices`].
@@ -218,12 +450,12 @@ pub struct DeviceReport {
 ///
 /// Forced-only accelerators (TensorRT, MIGraphX, QNN) are included: this is
 /// the place to find out whether they agree.
-pub fn agree_across_devices(
+pub fn agree_across_devices_specs(
     backend: &dyn Backend,
     platform: Platform,
     model: &Path,
     opts: &OpenOptions,
-    cases: &[Case],
+    cases: &[Spec],
     tol: Tolerance,
 ) -> Result<Vec<DeviceReport>, String> {
     let cpu = backend
@@ -259,17 +491,12 @@ pub fn agree_across_devices(
                     Ok(g) => g,
                     Err(e) => return DeviceVerdict::Disagrees(format!("{}: {e}", c.name)),
                 };
-                for (n, w) in want {
-                    let Some(g) = find(&got, n) else {
-                        return DeviceVerdict::Disagrees(format!("{}: no output {n}", c.name));
-                    };
-                    match compare(g, w, tol) {
-                        Ok(ag) => {
-                            cos = cos.min(ag.cosine);
-                            abs = abs.max(ag.max_abs);
-                        }
-                        Err(e) => return DeviceVerdict::Disagrees(format!("{}: {n}: {e}", c.name)),
+                match across(c, want, &got, tol) {
+                    Ok(ag) => {
+                        cos = cos.min(ag.cosine);
+                        abs = abs.max(ag.max_abs);
                     }
+                    Err(e) => return DeviceVerdict::Disagrees(format!("{}: {e}", c.name)),
                 }
             }
             DeviceVerdict::Agrees(Agreement {
@@ -317,12 +544,12 @@ impl fmt::Display for SuiteReport {
 /// The whole kit against one back end and one model file. A device that is
 /// claimed but absent is skipped, never a failure; a device that opens and
 /// disagrees is.
-pub fn run_suite(
+pub fn run_suite_specs(
     backend: &dyn Backend,
     platform: Platform,
     model: &Path,
     opts: &OpenOptions,
-    cases: &[Case],
+    cases: &[Spec],
     tol: Tolerance,
 ) -> SuiteReport {
     let mut rep = SuiteReport::default();
@@ -372,10 +599,12 @@ pub fn run_suite(
         };
         let renamed: Vec<(&str, &Tensor)> =
             c.inputs.iter().map(|(_, t)| ("no_such_input", t)).collect();
-        add(
-            "an unknown input name is an error",
-            bad("unknown input", &|| cpu.run(&renamed, &[])),
-        );
+        if !c.inputs.is_empty() {
+            add(
+                "an unknown input name is an error",
+                bad("unknown input", &|| cpu.run(&renamed, &[])),
+            );
+        }
         add(
             "no inputs is an error",
             bad("no inputs", &|| {
@@ -396,7 +625,7 @@ pub fn run_suite(
     // The recorded outputs, twice (determinism), and from threads.
     add(
         "the cpu gives the recorded outputs",
-        check_session(cpu.as_ref(), cases, tol),
+        check_specs(cpu.as_ref(), cases, tol),
     );
     let first: Result<Vec<_>, _> = cases.iter().map(|c| run_case(cpu.as_ref(), c)).collect();
     add(
@@ -416,7 +645,7 @@ pub fn run_suite(
     );
     let threaded = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..4)
-            .map(|_| sc.spawn(|| check_session(cpu.as_ref(), cases, tol)))
+            .map(|_| sc.spawn(|| check_specs(cpu.as_ref(), cases, tol)))
             .collect();
         hs.into_iter()
             .map(|h| h.join().unwrap_or_else(|_| Err("thread panicked".into())))
@@ -428,7 +657,7 @@ pub fn run_suite(
     );
 
     // Devices.
-    match agree_across_devices(backend, platform, model, opts, cases, tol) {
+    match agree_across_devices_specs(backend, platform, model, opts, cases, tol) {
         Err(e) => add("devices agree with the cpu", Err(e)),
         Ok(reports) => {
             for r in reports {
@@ -453,6 +682,30 @@ pub fn run_suite(
         }
     }
     rep
+}
+
+/// [`agree_across_devices_specs`] over [`Case`]s.
+pub fn agree_across_devices(
+    backend: &dyn Backend,
+    platform: Platform,
+    model: &Path,
+    opts: &OpenOptions,
+    cases: &[Case],
+    tol: Tolerance,
+) -> Result<Vec<DeviceReport>, String> {
+    agree_across_devices_specs(backend, platform, model, opts, &specs_of(cases), tol)
+}
+
+/// The whole kit against one back end and one model file, with [`Case`]s.
+pub fn run_suite(
+    backend: &dyn Backend,
+    platform: Platform,
+    model: &Path,
+    opts: &OpenOptions,
+    cases: &[Case],
+    tol: Tolerance,
+) -> SuiteReport {
+    run_suite_specs(backend, platform, model, opts, &specs_of(cases), tol)
 }
 
 #[cfg(test)]
@@ -750,5 +1003,204 @@ mod tests {
             "{}",
             sel.why()
         );
+    }
+
+    /// A back end whose outputs are `audio` (noise that differs on every
+    /// device), `durations` (integers, one off on the "gpu") and a finite
+    /// scalar, per device.
+    struct Noisy;
+    struct NoisySession {
+        dev: usize,
+    }
+    impl Session for NoisySession {
+        fn inputs(&self) -> Vec<TensorInfo> {
+            vec![]
+        }
+        fn outputs(&self) -> Vec<TensorInfo> {
+            vec![TensorInfo {
+                name: "audio".into(),
+                dtype: None,
+                shape: vec![],
+            }]
+        }
+        fn run(&self, _i: &[(&str, &Tensor)], o: &[&str]) -> Result<Vec<(String, Tensor)>, String> {
+            if o.iter().any(|n| !["audio", "durations"].contains(n)) {
+                return Err("no such output".into());
+            }
+            let d = self.dev as i64;
+            let audio: Vec<f32> = (0..768)
+                .map(|i| ((i * 7 + self.dev * 13) % 17) as f32 / 17.0 - 0.5)
+                .collect();
+            Ok(vec![
+                ("audio".into(), Tensor::f32(vec![768], audio).unwrap()),
+                (
+                    "durations".into(),
+                    Tensor::i64(vec![3], vec![2 + d, 2, 2]).unwrap(),
+                ),
+            ])
+        }
+    }
+    impl Backend for Noisy {
+        fn id(&self) -> &'static str {
+            "noisy"
+        }
+        fn format(&self) -> Format {
+            Format::Onnx
+        }
+        fn accelerators(&self) -> &'static [Accelerator] {
+            &[Accelerator::Cpu, Accelerator::Vulkan]
+        }
+        fn available(&self, _a: Accelerator) -> Result<(), String> {
+            Ok(())
+        }
+        fn presence(&self, _a: Accelerator, _p: Platform) -> Presence {
+            Presence::Present
+        }
+        fn open(
+            &self,
+            _m: &Path,
+            a: Accelerator,
+            _o: &OpenOptions,
+        ) -> Result<Box<dyn Session>, String> {
+            Ok(Box::new(NoisySession {
+                dev: usize::from(a != Accelerator::Cpu),
+            }))
+        }
+    }
+
+    fn noisy_spec(int_allow: i64) -> Spec {
+        Spec::new("voice", vec![])
+            .expect(
+                "durations",
+                Expect::IntWithin {
+                    want: Tensor::i64(vec![3], vec![2, 2, 2]).unwrap(),
+                    max_abs: int_allow,
+                },
+            )
+            .expect("audio", Expect::NotSilent { min_peak: 0.1 })
+            .relation("audio is 128 samples per frame", |o| {
+                let frames: i64 = o
+                    .require("durations")?
+                    .as_i64()
+                    .ok_or("durations")?
+                    .iter()
+                    .sum();
+                let n = o.require("audio")?.shape[0] as i64;
+                if (n - frames * 128).abs() <= 2 * 128 {
+                    Ok(())
+                } else {
+                    Err(format!("{n} samples for {frames} frames"))
+                }
+            })
+    }
+
+    #[test]
+    fn integer_bounds_and_sanity_checks_replace_equality_for_a_noisy_model() {
+        let r = run_suite_specs(
+            &Noisy,
+            LINUX,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &[noisy_spec(1)],
+            Tolerance::SAME_WEIGHTS,
+        );
+        println!("{r}");
+        r.assert_ok();
+        assert!(r.to_string().contains("vulkan agrees with the cpu"));
+        // The same model through the equality-based path would be refused:
+        // the noise differs per device.
+        let cs = [Case {
+            name: "c".into(),
+            inputs: vec![],
+            outputs: vec![],
+            expected: vec![],
+        }];
+        let r = run_suite(
+            &Noisy,
+            LINUX,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &cs,
+            Tolerance::SAME_WEIGHTS,
+        );
+        assert!(!r.passed(), "Case compares every output across devices");
+    }
+
+    #[test]
+    fn a_bound_of_zero_still_means_equal_and_relations_and_peaks_fail_loudly() {
+        let r = run_suite_specs(
+            &Noisy,
+            LINUX,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &[noisy_spec(0)],
+            Tolerance::SAME_WEIGHTS,
+        );
+        assert!(!r.passed());
+        assert!(
+            r.to_string().contains("integers differ by 1, allowed 0"),
+            "{r}"
+        );
+        // Silence is refused.
+        let s = NoisySession { dev: 0 };
+        let silent = Spec::new("s", vec![]).expect("audio", Expect::NotSilent { min_peak: 5.0 });
+        assert!(
+            check_specs(&s, &[silent], Tolerance::SAME_WEIGHTS)
+                .unwrap_err()
+                .contains("silent")
+        );
+        // A broken relation names itself.
+        let bad = Spec::new("r", vec![]).relation("one sample per frame", |o| {
+            let n = o.require("audio")?.shape[0];
+            if n == 6 {
+                Ok(())
+            } else {
+                Err(format!("{n} samples"))
+            }
+        });
+        let e = check_specs(&s, &[bad], Tolerance::SAME_WEIGHTS).unwrap_err();
+        assert!(e.contains("one sample per frame: 768 samples"), "{e}");
+        // compare_int on its own.
+        let a = Tensor::i64(vec![2], vec![5, 9]).unwrap();
+        let b = Tensor::i64(vec![2], vec![6, 8]).unwrap();
+        assert_eq!(compare_int(&a, &b, 1), Ok(1));
+        assert!(compare_int(&a, &b, 0).is_err());
+        let f = Tensor::f32(vec![2], vec![1.0, 2.0]).unwrap();
+        assert!(
+            compare_int(&f, &f, 9)
+                .unwrap_err()
+                .contains("not an integer")
+        );
+    }
+
+    #[test]
+    fn a_spec_works_as_the_canary_and_cases_still_convert() {
+        use crate::device::DeviceRequest;
+        use crate::select::select;
+        let v = spec_verifier(vec![noisy_spec(1)], Tolerance::SAME_WEIGHTS);
+        let (_, sel) = select(
+            DeviceRequest::Auto,
+            LINUX,
+            &Noisy,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &v,
+        )
+        .unwrap();
+        assert_eq!(sel.chosen, Some(Accelerator::Vulkan), "{}", sel.why());
+        let strict = spec_verifier(vec![noisy_spec(0)], Tolerance::SAME_WEIGHTS);
+        let (_, sel) = select(
+            DeviceRequest::Auto,
+            LINUX,
+            &Noisy,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &strict,
+        )
+        .unwrap();
+        assert_eq!(sel.chosen, Some(Accelerator::Cpu));
+        let s: Spec = cases().remove(0).into();
+        assert_eq!(s.across, Across::AllOutputs);
+        assert!(matches!(s.expect[0].1, Expect::Recorded(_)));
     }
 }

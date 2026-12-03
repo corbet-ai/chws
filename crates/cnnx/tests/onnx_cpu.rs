@@ -232,3 +232,87 @@ fn several_sessions_run_from_several_threads() {
         }
     });
 }
+
+#[test]
+fn run_owned_gives_the_same_answer_as_run_and_checks_names_the_same_way() {
+    let s = open_cpu("owned");
+    let ids = vec![vec![3i64, 4, 5]];
+    let a = s.run(&named_refs(&input(&ids, 1.5)), &[]).unwrap();
+    let b = s.run_owned(input(&ids, 1.5), &[]).unwrap();
+    assert_eq!(a, b);
+    let mut bad = input(&ids, 1.0);
+    bad[0].0 = "tokens".into();
+    assert!(
+        s.run_owned(bad, &[])
+            .unwrap_err()
+            .contains("no input \"tokens\"")
+    );
+    assert!(s.run_owned(vec![], &[]).unwrap_err().contains("missing"));
+}
+
+#[test]
+fn a_model_set_is_selected_as_one_unit_with_the_verifier_told_the_device() {
+    use chws::{AutoPolicy, SelectOptions, select_set};
+    let p = write_model("set");
+    let q = write_identity("set");
+    let files = [("embedder", p.as_path()), ("identity", q.as_path())];
+    let seen = std::cell::RefCell::new(vec![]);
+    let (set, sel) = select_set(
+        DeviceRequest::Auto,
+        Platform::current(),
+        &Cnnx::new(),
+        &files,
+        &OpenOptions::default(),
+        &SelectOptions {
+            auto: AutoPolicy::CpuOnly,
+        },
+        &|set, a| {
+            seen.borrow_mut().push(a);
+            // The chain: embedder output goes through the identity model.
+            let e = set.run(
+                "embedder",
+                &named_refs(&input(&[vec![1, 2, 3]], 1.0)),
+                &["embedding"],
+            )?;
+            let flat = chws::Tensor::f32(
+                vec![e[0].1.shape.iter().product()],
+                e[0].1.as_f32().unwrap().to_vec(),
+            )
+            .unwrap();
+            let y = set.run("identity", &[("x", &flat)], &[])?;
+            if y[0].1.as_f32() == e[0].1.as_f32() {
+                Ok(format!("chain ok on {a}"))
+            } else {
+                Err("chain differs".into())
+            }
+        },
+    )
+    .map_err(|s| s.why())
+    .unwrap();
+    assert_eq!(*seen.borrow(), vec![Accelerator::Cpu]);
+    assert_eq!(sel.chosen, Some(Accelerator::Cpu));
+    assert!(
+        sel.why().contains("request auto (policy: cpu only)"),
+        "{}",
+        sel.why()
+    );
+    assert_eq!(set.names(), ["embedder", "identity"]);
+
+    // A part that is not a model refuses the set and names the part.
+    let junk = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("garbage/not-a-model.onnx");
+    std::fs::create_dir_all(junk.parent().unwrap()).unwrap();
+    std::fs::write(&junk, b"nope").unwrap();
+    let files = [("embedder", p.as_path()), ("broken", junk.as_path())];
+    let e = select_set(
+        DeviceRequest::Only(Accelerator::Cpu),
+        Platform::current(),
+        &Cnnx::new(),
+        &files,
+        &OpenOptions::default(),
+        &SelectOptions::default(),
+        &|_, _| Ok("unreached".into()),
+    )
+    .err()
+    .unwrap();
+    assert!(e.why().contains("failed to open: broken:"), "{}", e.why());
+}

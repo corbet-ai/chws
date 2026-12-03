@@ -19,7 +19,7 @@
 use crate::backend::{Backend, OpenOptions, Session};
 use crate::device::{Accelerator, DeviceRequest, Kind, Os, Platform, plan};
 use crate::probe::{Hardware, Presence};
-use crate::select::{Selection, select};
+use crate::select::{SelectOptions, Selection, select_with};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -587,6 +587,30 @@ pub fn open_best(
     resolve: &dyn Fn(&Choice) -> Result<PathBuf, String>,
     verify: &dyn Fn(&dyn Session) -> Result<String, String>,
 ) -> Result<Opened, String> {
+    open_best_with(
+        ranking,
+        backends,
+        platform,
+        request,
+        opts,
+        &SelectOptions::default(),
+        resolve,
+        verify,
+    )
+}
+
+/// [`open_best`] with the model's own `auto` policy.
+#[allow(clippy::too_many_arguments)]
+pub fn open_best_with(
+    ranking: &Ranking,
+    backends: &[&dyn Backend],
+    platform: Platform,
+    request: DeviceRequest,
+    opts: &OpenOptions,
+    so: &SelectOptions,
+    resolve: &dyn Fn(&Choice) -> Result<PathBuf, String>,
+    verify: &dyn Fn(&dyn Session) -> Result<String, String>,
+) -> Result<Opened, String> {
     let mut record = Vec::new();
     for c in &ranking.choices {
         let Some(b) = backends.iter().find(|b| b.format() == c.offer.format) else {
@@ -603,7 +627,7 @@ pub fn open_best(
                 continue;
             }
         };
-        match select(request, platform, *b, &path, opts, verify) {
+        match select_with(request, platform, *b, &path, opts, so, verify) {
             Ok((session, selection)) => {
                 return Ok(Opened {
                     session,

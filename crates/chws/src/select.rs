@@ -15,9 +15,10 @@
 //! Nothing here knows about a runtime: tests drive it with fake back ends.
 
 use crate::backend::{Backend, OpenOptions, Session};
-use crate::device::{Accelerator, DeviceRequest, Platform, plan};
+use crate::device::{Accelerator, AutoPolicy, DeviceRequest, Platform, plan_with};
 use crate::format::Format;
 use crate::probe::Presence;
+use crate::tensor::Tensor;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -58,6 +59,8 @@ pub struct Selection {
     pub backend: &'static str,
     pub format: Format,
     pub request: DeviceRequest,
+    /// What `auto` meant for this model. Only matters when `request` is `auto`.
+    pub policy: AutoPolicy,
     /// `None` only in the record of a failed selection.
     pub chosen: Option<Accelerator>,
     pub attempts: Vec<Attempt>,
@@ -91,14 +94,21 @@ impl Selection {
             s.push_str(&line);
             s.push('\n');
         }
+        let request = if self.request == DeviceRequest::Auto
+            && self.policy != AutoPolicy::AcceleratorsFirst
+        {
+            format!("auto (policy: {})", self.policy.describe())
+        } else {
+            self.request.to_string()
+        };
         match self.chosen {
             Some(c) => s.push_str(&format!(
-                "{} ({}), request {}: running on {c}",
-                self.backend, self.format, self.request
+                "{} ({}), request {request}: running on {c}",
+                self.backend, self.format
             )),
             None => s.push_str(&format!(
-                "{} ({}), request {}: nothing could run",
-                self.backend, self.format, self.request
+                "{} ({}), request {request}: nothing could run",
+                self.backend, self.format
             )),
         }
         s
@@ -138,12 +148,18 @@ impl Stopwatch {
     }
 }
 
+/// Options of a selection beyond the request.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelectOptions {
+    /// What `auto` means for this model.
+    pub auto: AutoPolicy,
+}
+
 /// Choose and open an accelerator for `request`.
 ///
 /// `verify` receives the opened session and returns `Ok(detail)` when its
-/// output is right and `Err(why)` when it is not. A library that opens several
-/// model files (an encoder and a decoder) selects on the first and opens the
-/// others on [`Selection::chosen`] with [`Backend::open`].
+/// output is right and `Err(why)` when it is not. For a model of several files
+/// use [`select_set`], which opens and checks them all on one accelerator.
 ///
 /// The error value carries the full [`Selection`] (with `chosen == None`); it
 /// happens only for a strict request, or on a platform where even the CPU
@@ -156,11 +172,127 @@ pub fn select(
     opts: &OpenOptions,
     verify: &dyn Fn(&dyn Session) -> Result<String, String>,
 ) -> Result<(Box<dyn Session>, Selection), Selection> {
+    select_with(
+        request,
+        platform,
+        backend,
+        model,
+        opts,
+        &SelectOptions::default(),
+        verify,
+    )
+}
+
+/// [`select`] with the model's own `auto` policy. The record still says what
+/// the caller asked (`auto`) and names the policy that shaped the plan.
+pub fn select_with(
+    request: DeviceRequest,
+    platform: Platform,
+    backend: &dyn Backend,
+    model: &Path,
+    opts: &OpenOptions,
+    so: &SelectOptions,
+    verify: &dyn Fn(&dyn Session) -> Result<String, String>,
+) -> Result<(Box<dyn Session>, Selection), Selection> {
+    walk(request, platform, backend, so, &|a| {
+        let session = backend.open(model, a, opts).map_err(Outcome::OpenFailed)?;
+        match verify(session.as_ref()) {
+            Ok(detail) => Ok((session, detail)),
+            Err(why) => Err(Outcome::Refused(why)),
+        }
+    })
+}
+
+/// Several model files opened on one accelerator, by part name.
+pub struct ModelSet {
+    parts: Vec<(String, Box<dyn Session>)>,
+}
+
+impl ModelSet {
+    /// The session of one part.
+    pub fn get(&self, part: &str) -> Option<&dyn Session> {
+        self.parts
+            .iter()
+            .find(|(n, _)| n == part)
+            .map(|(_, s)| s.as_ref())
+    }
+
+    /// The part names, in the order they were given.
+    pub fn names(&self) -> Vec<&str> {
+        self.parts.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// Run one part; an unknown part is an `Err`.
+    pub fn run(
+        &self,
+        part: &str,
+        inputs: &[(&str, &Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<(String, Tensor)>, String> {
+        self.get(part)
+            .ok_or_else(|| {
+                format!(
+                    "the model set has no part {part:?}; its parts are {:?}",
+                    self.names()
+                )
+            })?
+            .run(inputs, outputs)
+    }
+
+    /// Take the sessions apart, in order.
+    pub fn into_parts(self) -> Vec<(String, Box<dyn Session>)> {
+        self.parts
+    }
+}
+
+/// Select an accelerator for a model of several files (an encoder and a
+/// decoder, six ONNX files of a speech model) as one unit.
+///
+/// For every accelerator the plan tries, **all** files are opened on it, and
+/// `verify` then runs over the whole set (a canary through the chain) and
+/// learns which accelerator is being tried. A file that fails to open, or a
+/// chain that gives wrong numbers, refuses that accelerator for the whole set
+/// and the next one is tried; the files never end up on different devices.
+/// The failing part is named in the record.
+pub fn select_set(
+    request: DeviceRequest,
+    platform: Platform,
+    backend: &dyn Backend,
+    files: &[(&str, &Path)],
+    opts: &OpenOptions,
+    so: &SelectOptions,
+    verify: &dyn Fn(&ModelSet, Accelerator) -> Result<String, String>,
+) -> Result<(ModelSet, Selection), Selection> {
+    walk(request, platform, backend, so, &|a| {
+        let mut parts = Vec::with_capacity(files.len());
+        for (name, path) in files {
+            let s = backend
+                .open(path, a, opts)
+                .map_err(|e| Outcome::OpenFailed(format!("{name}: {e}")))?;
+            parts.push((name.to_string(), s));
+        }
+        let set = ModelSet { parts };
+        match verify(&set, a) {
+            Ok(detail) => Ok((set, detail)),
+            Err(why) => Err(Outcome::Refused(why)),
+        }
+    })
+}
+
+/// The walk over the plan, shared by every form of selection. `try_one` opens
+/// and verifies whatever is being selected on one accelerator.
+fn walk<T>(
+    request: DeviceRequest,
+    platform: Platform,
+    backend: &dyn Backend,
+    so: &SelectOptions,
+    try_one: &dyn Fn(Accelerator) -> Result<(T, String), Outcome>,
+) -> Result<(T, Selection), Selection> {
     let strict = request.strict();
     let mut attempts: Vec<Attempt> = Vec::new();
-    let mut found: Option<Box<dyn Session>> = None;
+    let mut found: Option<T> = None;
     let supported = backend.accelerators();
-    for acc in plan(request, platform) {
+    for acc in plan_with(request, platform, so.auto) {
         let record = |outcome, elapsed| Attempt {
             accelerator: acc,
             outcome,
@@ -193,20 +325,12 @@ pub fn select(
             continue;
         }
         let t0 = Stopwatch::start();
-        let tried = catch_unwind(AssertUnwindSafe(|| {
-            let session = backend
-                .open(model, acc, opts)
-                .map_err(Outcome::OpenFailed)?;
-            match verify(session.as_ref()) {
-                Ok(detail) => Ok((session, detail)),
-                Err(why) => Err(Outcome::Refused(why)),
-            }
-        }));
+        let tried = catch_unwind(AssertUnwindSafe(|| try_one(acc)));
         let elapsed = t0.elapsed();
         match tried {
-            Ok(Ok((session, detail))) => {
+            Ok(Ok((value, detail))) => {
                 attempts.push(record(Outcome::Chosen(detail), elapsed));
-                found = Some(session);
+                found = Some(value);
             }
             Ok(Err(outcome)) => attempts.push(record(outcome, elapsed)),
             Err(p) => attempts.push(record(
@@ -223,6 +347,7 @@ pub fn select(
         backend: backend.id(),
         format: backend.format(),
         request,
+        policy: so.auto,
         chosen,
         attempts,
     };
@@ -278,6 +403,8 @@ pub mod fake {
         pub present: HashMap<Accelerator, Presence>,
         pub behaviour: HashMap<Accelerator, Behaviour>,
         pub opened: Mutex<Vec<Accelerator>>,
+        /// Opening the file with this name fails on this accelerator.
+        pub fail_files: Vec<(Accelerator, &'static str)>,
     }
 
     impl FakeBackend {
@@ -290,6 +417,7 @@ pub mod fake {
                 present: items.iter().map(|i| (i.0, i.1)).collect(),
                 behaviour: items.iter().map(|i| (i.0, i.2.clone())).collect(),
                 opened: Default::default(),
+                fail_files: Vec::new(),
             }
         }
 
@@ -320,11 +448,18 @@ pub mod fake {
         }
         fn open(
             &self,
-            _model: &Path,
+            model: &Path,
             a: Accelerator,
             _opts: &OpenOptions,
         ) -> Result<Box<dyn Session>, String> {
             self.opened.lock().unwrap().push(a);
+            if self
+                .fail_files
+                .iter()
+                .any(|(fa, f)| *fa == a && model.file_name().is_some_and(|n| n.to_str() == Some(f)))
+            {
+                return Err(format!("{} does not run on {a}", model.display()));
+            }
             match &self.behaviour[&a] {
                 Behaviour::Works(v) => Ok(Box::new(Fixed(*v))),
                 Behaviour::Fails(why) => Err(why.to_string()),
@@ -532,5 +667,213 @@ mod tests {
         let (r, s) = go(DeviceRequest::Auto, &b).unwrap();
         assert_eq!(s.chosen, Some(Cpu));
         assert_eq!(r.run(&[], &[]).unwrap()[0].1.as_f32().unwrap()[0], 1.0);
+    }
+
+    #[test]
+    fn cpu_first_tries_the_cpu_and_keeps_the_accelerators_as_fallback() {
+        let b = FakeBackend::new(&[(Cuda, Present, Works(1.0)), (Cpu, Present, Works(1.0))]);
+        let so = SelectOptions {
+            auto: AutoPolicy::CpuFirst,
+        };
+        let (_, s) = select_with(
+            DeviceRequest::Auto,
+            LINUX,
+            &b,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &so,
+            &verify,
+        )
+        .unwrap();
+        assert_eq!(s.chosen, Some(Cpu));
+        assert_eq!(b.opened(), vec![Cpu], "the GPU was never opened");
+        assert_eq!(s.request, DeviceRequest::Auto);
+        assert!(
+            s.why()
+                .ends_with("fake (onnx), request auto (policy: cpu first): running on cpu"),
+            "{}",
+            s.why()
+        );
+
+        // A CPU that gives wrong numbers still falls back to an accelerator.
+        let b = FakeBackend::new(&[(Cuda, Present, Works(1.0)), (Cpu, Present, Works(0.0))]);
+        let (_, s) = select_with(
+            DeviceRequest::Auto,
+            LINUX,
+            &b,
+            Path::new("m"),
+            &OpenOptions::default(),
+            &so,
+            &verify,
+        )
+        .unwrap();
+        assert_eq!(s.chosen, Some(Cuda));
+        assert!(s.why().contains("cpu: refused"));
+    }
+
+    #[test]
+    fn cpu_only_never_touches_an_accelerator_but_named_requests_are_honoured() {
+        let b = FakeBackend::new(&[(Cuda, Present, Works(1.0)), (Cpu, Present, Works(1.0))]);
+        let so = SelectOptions {
+            auto: AutoPolicy::CpuOnly,
+        };
+        let go = |r| {
+            select_with(
+                r,
+                LINUX,
+                &b,
+                Path::new("m"),
+                &OpenOptions::default(),
+                &so,
+                &verify,
+            )
+        };
+        let (_, s) = go(DeviceRequest::Auto).unwrap();
+        assert_eq!(s.chosen, Some(Cpu));
+        assert_eq!(s.attempts.len(), 1);
+        assert!(s.why().contains("request auto (policy: cpu only)"));
+        // gpu, and a named accelerator, ignore the policy.
+        let (_, s) = go(DeviceRequest::Gpu).unwrap();
+        assert_eq!(s.chosen, Some(Cuda));
+        assert!(s.why().contains("request gpu:"), "{}", s.why());
+        let (_, s) = go(DeviceRequest::Only(Cuda)).unwrap();
+        assert_eq!(s.chosen, Some(Cuda));
+    }
+
+    #[test]
+    fn the_default_policy_leaves_the_record_as_it_was() {
+        let b = FakeBackend::new(&[(Cpu, Present, Works(1.0))]);
+        let (_, s) = go(DeviceRequest::Auto, &b).unwrap();
+        assert_eq!(s.policy, AutoPolicy::AcceleratorsFirst);
+        assert!(s.why().ends_with("request auto: running on cpu"));
+    }
+
+    fn files() -> [(&'static str, &'static Path); 3] {
+        [
+            ("frontend", Path::new("d/frontend.onnx")),
+            ("encoder", Path::new("d/encoder.onnx")),
+            ("decoder", Path::new("d/decoder.onnx")),
+        ]
+    }
+
+    fn set_verify(set: &ModelSet, a: Accelerator) -> Result<String, String> {
+        // The canary runs through the chain and learns the accelerator.
+        let mut sum = 0.0;
+        for n in set.names() {
+            sum += set.run(n, &[], &[])?[0].1.as_f32().unwrap()[0];
+        }
+        if (sum - 3.0).abs() < 1e-6 {
+            Ok(format!("chain ok on {a}"))
+        } else {
+            Err(format!("chain gave {sum} on {a}"))
+        }
+    }
+
+    #[test]
+    fn a_set_is_opened_whole_on_one_accelerator_and_the_verifier_learns_which() {
+        let b = FakeBackend::new(&[(Cuda, Present, Works(1.0)), (Cpu, Present, Works(1.0))]);
+        let (set, s) = select_set(
+            DeviceRequest::Auto,
+            LINUX,
+            &b,
+            &files(),
+            &OpenOptions::default(),
+            &SelectOptions::default(),
+            &set_verify,
+        )
+        .unwrap();
+        assert_eq!(s.chosen, Some(Cuda));
+        assert_eq!(set.names(), ["frontend", "encoder", "decoder"]);
+        assert!(set.get("encoder").is_some() && set.get("nope").is_none());
+        assert!(set.run("nope", &[], &[]).unwrap_err().contains("no part"));
+        assert_eq!(b.opened(), vec![Cuda; 3]);
+        assert!(s.why().contains("chain ok on cuda"));
+    }
+
+    #[test]
+    fn a_later_file_that_fails_refuses_the_accelerator_for_the_whole_set() {
+        let mut b = FakeBackend::new(&[(Cuda, Present, Works(1.0)), (Cpu, Present, Works(1.0))]);
+        b.fail_files = vec![(Cuda, "decoder.onnx")];
+        let (_, s) = select_set(
+            DeviceRequest::Auto,
+            LINUX,
+            &b,
+            &files(),
+            &OpenOptions::default(),
+            &SelectOptions::default(),
+            &set_verify,
+        )
+        .unwrap();
+        assert_eq!(s.chosen, Some(Cpu));
+        let why = s.why();
+        assert!(
+            why.contains("cuda: failed to open: decoder: d/decoder.onnx does not run on cuda"),
+            "{why}"
+        );
+        // Cuda took the first two files before failing; the CPU got all three.
+        assert_eq!(b.opened(), vec![Cuda, Cuda, Cuda, Cpu, Cpu, Cpu]);
+    }
+
+    #[test]
+    fn a_chain_that_gives_wrong_numbers_is_refused_and_a_strict_set_fails() {
+        let b = FakeBackend::new(&[(WebGpu, Present, Works(0.5)), (Cpu, Present, Works(1.0))]);
+        let (_, s) = select_set(
+            DeviceRequest::Auto,
+            LINUX,
+            &b,
+            &files(),
+            &OpenOptions::default(),
+            &SelectOptions::default(),
+            &set_verify,
+        )
+        .unwrap();
+        assert_eq!(s.chosen, Some(Cpu));
+        assert!(
+            s.why()
+                .contains("webgpu: refused, wrong output: chain gave 1.5 on webgpu"),
+            "{}",
+            s.why()
+        );
+        let e = select_set(
+            DeviceRequest::Only(WebGpu),
+            LINUX,
+            &b,
+            &files(),
+            &OpenOptions::default(),
+            &SelectOptions::default(),
+            &set_verify,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e.chosen, None);
+    }
+
+    #[test]
+    fn a_set_follows_the_auto_policy_too() {
+        let b = FakeBackend::new(&[(Cuda, Present, Works(1.0)), (Cpu, Present, Works(1.0))]);
+        let so = SelectOptions {
+            auto: AutoPolicy::CpuOnly,
+        };
+        let (_, s) = select_set(
+            DeviceRequest::Auto,
+            LINUX,
+            &b,
+            &files(),
+            &OpenOptions::default(),
+            &so,
+            &set_verify,
+        )
+        .unwrap();
+        assert_eq!(s.chosen, Some(Cpu));
+        assert_eq!(b.opened(), vec![Cpu; 3]);
+    }
+
+    #[test]
+    fn run_owned_defaults_to_run() {
+        let t = Tensor::f32(vec![1], vec![1.0]).unwrap();
+        let s = Fixed(4.0);
+        let a = s.run(&[("x", &t)], &[]).unwrap();
+        let b = s.run_owned(vec![("x".to_string(), t)], &[]).unwrap();
+        assert_eq!(a, b);
     }
 }

@@ -35,6 +35,17 @@ pub trait Session: Send + Sync {
         outputs: &[&str],
     ) -> Result<Vec<(String, Tensor)>, String>;
 
+    /// [`Session::run`] that takes the tensors by value, so a back end may move
+    /// their buffers into its runtime instead of copying them. The default
+    /// borrows and calls `run`. Same results either way.
+    fn run_owned(
+        &self,
+        inputs: Vec<(String, Tensor)>,
+        outputs: &[&str],
+    ) -> Result<Vec<(String, Tensor)>, String> {
+        self.run(&crate::tensor::named_refs(&inputs), outputs)
+    }
+
     /// Finish and return the runtime's profile of every run so far (JSON), when
     /// profiling was asked for in [`OpenOptions::profile`].
     fn end_profile(&self) -> Option<String> {

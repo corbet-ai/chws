@@ -32,12 +32,16 @@ pub mod store;
 pub mod tensor;
 
 pub use backend::{Backend, OpenOptions, Session};
-pub use device::{Accelerator, DeviceRequest, Kind, Os, Platform, UnknownDevice, plan};
+pub use device::{
+    Accelerator, AutoPolicy, DeviceRequest, Kind, Os, Platform, UnknownDevice, plan, plan_with,
+};
 pub use format::{
     Choice, DEFAULT_RULES, Format, Machine, NoOffer, Offer, Opened, Precision, Ranking, Rule,
-    choose, open_best,
+    choose, open_best, open_best_with,
 };
 pub use probe::{Hardware, Presence, Vendor};
-pub use select::{Attempt, Outcome, Selection, select};
+pub use select::{
+    Attempt, ModelSet, Outcome, SelectOptions, Selection, select, select_set, select_with,
+};
 pub use store::{FileSpec, Pack, Source, Store, StoreError};
 pub use tensor::{DType, Data, Tensor, TensorInfo, named_refs};

@@ -348,6 +348,23 @@ fn to_ort(t: &Tensor) -> Result<DynValue, String> {
     })
 }
 
+fn to_ort_owned(t: Tensor) -> Result<DynValue, String> {
+    let shape: Vec<i64> = t.shape.iter().map(|&d| d as i64).collect();
+    Ok(match t.data {
+        Data::F32(v) => OrtTensor::from_array((shape, v)).map_err(err)?.into_dyn(),
+        Data::F16(v) => OrtTensor::from_array((
+            shape,
+            v.into_iter().map(half::f16::from_bits).collect::<Vec<_>>(),
+        ))
+        .map_err(err)?
+        .into_dyn(),
+        Data::I64(v) => OrtTensor::from_array((shape, v)).map_err(err)?.into_dyn(),
+        Data::I32(v) => OrtTensor::from_array((shape, v)).map_err(err)?.into_dyn(),
+        Data::U8(v) => OrtTensor::from_array((shape, v)).map_err(err)?.into_dyn(),
+        Data::Bool(v) => OrtTensor::from_array((shape, v)).map_err(err)?.into_dyn(),
+    })
+}
+
 fn from_ort(name: &str, v: &DynValue) -> Result<Tensor, String> {
     let ValueType::Tensor { ty, .. } = v.dtype() else {
         return Err(format!("output {name} is not a tensor"));
@@ -390,24 +407,13 @@ fn from_ort(name: &str, v: &DynValue) -> Result<Tensor, String> {
     Tensor::new(shape, data).map_err(err)
 }
 
-impl Session for OrtSession {
-    fn inputs(&self) -> Vec<TensorInfo> {
-        self.session
-            .lock()
-            .map(|s| s.inputs().iter().map(info).collect())
-            .unwrap_or_default()
-    }
-
-    fn outputs(&self) -> Vec<TensorInfo> {
-        self.session
-            .lock()
-            .map(|s| s.outputs().iter().map(info).collect())
-            .unwrap_or_default()
-    }
-
-    fn run(
+impl OrtSession {
+    /// The one run path. `names` are the input names; `value(i)` makes the
+    /// ONNX Runtime value of input `i` (cloned from a borrow, or moved).
+    fn go(
         &self,
-        inputs: &[(&str, &Tensor)],
+        names: &[&str],
+        mut value: impl FnMut(usize) -> Result<DynValue, String>,
         outputs: &[&str],
     ) -> Result<Vec<(String, Tensor)>, String> {
         let mut session = self
@@ -415,7 +421,7 @@ impl Session for OrtSession {
             .lock()
             .map_err(|_| "session lock poisoned".to_string())?;
         // Check the names here so the error says which one is wrong.
-        for (n, _) in inputs {
+        for n in names {
             if !session.inputs().iter().any(|i| i.name() == *n) {
                 return Err(format!(
                     "the model has no input {n:?}; its inputs are {:?}",
@@ -428,7 +434,7 @@ impl Session for OrtSession {
             }
         }
         for i in session.inputs() {
-            if !inputs.iter().any(|(n, _)| *n == i.name()) {
+            if !names.contains(&i.name()) {
                 return Err(format!("input {:?} is missing", i.name()));
             }
         }
@@ -444,9 +450,10 @@ impl Session for OrtSession {
                 ));
             }
         }
-        let values: Vec<(String, DynValue)> = inputs
+        let values: Vec<(String, DynValue)> = names
             .iter()
-            .map(|(n, t)| Ok((n.to_string(), to_ort(t)?)))
+            .enumerate()
+            .map(|(i, n)| Ok((n.to_string(), value(i)?)))
             .collect::<Result<_, String>>()?;
         let wanted: Vec<String> = if outputs.is_empty() {
             known
@@ -468,6 +475,47 @@ impl Session for OrtSession {
                 Ok((n.clone(), from_ort(n, v)?))
             })
             .collect()
+    }
+}
+
+impl Session for OrtSession {
+    fn inputs(&self) -> Vec<TensorInfo> {
+        self.session
+            .lock()
+            .map(|s| s.inputs().iter().map(info).collect())
+            .unwrap_or_default()
+    }
+
+    fn outputs(&self) -> Vec<TensorInfo> {
+        self.session
+            .lock()
+            .map(|s| s.outputs().iter().map(info).collect())
+            .unwrap_or_default()
+    }
+
+    fn run(
+        &self,
+        inputs: &[(&str, &Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<(String, Tensor)>, String> {
+        let names: Vec<&str> = inputs.iter().map(|(n, _)| *n).collect();
+        self.go(&names, |i| to_ort(inputs[i].1), outputs)
+    }
+
+    /// Moves each buffer into ONNX Runtime instead of cloning it.
+    fn run_owned(
+        &self,
+        inputs: Vec<(String, Tensor)>,
+        outputs: &[&str],
+    ) -> Result<Vec<(String, Tensor)>, String> {
+        let (names_owned, mut tensors): (Vec<String>, Vec<Option<Tensor>>) =
+            inputs.into_iter().map(|(n, t)| (n, Some(t))).unzip();
+        let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
+        self.go(
+            &names,
+            |i| to_ort_owned(tensors[i].take().ok_or("input used twice")?),
+            outputs,
+        )
     }
 
     fn end_profile(&self) -> Option<String> {

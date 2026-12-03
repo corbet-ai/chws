@@ -290,15 +290,55 @@ fn auto_order(p: Platform) -> Vec<Accelerator> {
     v
 }
 
+/// What `auto` means for one model. A library sets it per model: a small model
+/// that is slower on a GPU than on the CPU says so here instead of
+/// reimplementing selection. Named requests (`gpu`, `npu`, an accelerator) are
+/// never changed by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum AutoPolicy {
+    /// The best hardware first, the CPU last (the default).
+    #[default]
+    AcceleratorsFirst,
+    /// The CPU first; the accelerators follow, so a failing CPU provider still
+    /// falls back.
+    CpuFirst,
+    /// The CPU only: `auto` never touches an accelerator for this model.
+    CpuOnly,
+}
+
+impl AutoPolicy {
+    /// Words for the selection record.
+    pub fn describe(self) -> &'static str {
+        match self {
+            AutoPolicy::AcceleratorsFirst => "accelerators first",
+            AutoPolicy::CpuFirst => "cpu first",
+            AutoPolicy::CpuOnly => "cpu only",
+        }
+    }
+}
+
 /// The accelerators to try for `request`, in order. Ends with the CPU unless
 /// the request is strict (`Only`).
 ///
 /// The plan is for every back end together; a back end skips what it cannot
 /// drive (see [`crate::select`]).
 pub fn plan(request: DeviceRequest, p: Platform) -> Vec<Accelerator> {
+    plan_with(request, p, AutoPolicy::AcceleratorsFirst)
+}
+
+/// [`plan`] with the model's own meaning of `auto`.
+pub fn plan_with(request: DeviceRequest, p: Platform, auto: AutoPolicy) -> Vec<Accelerator> {
     use Accelerator::*;
     match request {
-        DeviceRequest::Auto => auto_order(p),
+        DeviceRequest::Auto => match auto {
+            AutoPolicy::AcceleratorsFirst => auto_order(p),
+            AutoPolicy::CpuFirst => {
+                let mut v = vec![Cpu];
+                v.extend(auto_order(p).into_iter().filter(|a| *a != Cpu));
+                v
+            }
+            AutoPolicy::CpuOnly => vec![Cpu],
+        },
         DeviceRequest::Gpu => {
             let mut v: Vec<_> = auto_order(p)
                 .into_iter()
@@ -437,6 +477,32 @@ mod tests {
             [OpenVinoNpu, DirectMlNpu, Qnn, Cpu]
         );
         assert_eq!(plan(DeviceRequest::Only(Cuda), LINUX), [Cuda]);
+    }
+
+    #[test]
+    fn the_auto_policy_changes_only_auto() {
+        use Accelerator::*;
+        assert_eq!(
+            plan_with(DeviceRequest::Auto, LINUX, AutoPolicy::CpuOnly),
+            [Cpu]
+        );
+        assert_eq!(
+            plan_with(DeviceRequest::Auto, LINUX, AutoPolicy::CpuFirst),
+            [Cpu, Cuda, Rocm, Vulkan, WebGpu, OpenVinoNpu, OpenVinoGpu]
+        );
+        assert_eq!(
+            plan_with(DeviceRequest::Auto, LINUX, AutoPolicy::AcceleratorsFirst),
+            plan(DeviceRequest::Auto, LINUX)
+        );
+        for pol in [AutoPolicy::CpuFirst, AutoPolicy::CpuOnly] {
+            for r in [
+                DeviceRequest::Gpu,
+                DeviceRequest::Npu,
+                DeviceRequest::Only(Cuda),
+            ] {
+                assert_eq!(plan_with(r, LINUX, pol), plan(r, LINUX), "{r} {pol:?}");
+            }
+        }
     }
 
     #[test]

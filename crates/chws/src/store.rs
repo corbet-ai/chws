@@ -133,6 +133,38 @@ impl Pack {
     }
 }
 
+/// The same calls given the cache directory, for libraries that keep a
+/// [`Pack`] in a static and a directory in their options. Each is
+/// `Store::at(cache)` and the method of the same name. The `_in` suffix keeps
+/// them apart from extension traits that libraries already wrote.
+impl Pack {
+    /// The directory of this pack under `cache`.
+    pub fn dir_in(&self, cache: &Path) -> PathBuf {
+        Store::at(cache).dir(self)
+    }
+
+    /// Whether every file is present with its size.
+    pub fn is_cached_in(&self, cache: &Path) -> bool {
+        Store::at(cache).is_cached(self)
+    }
+
+    /// The directory of a complete pack, or [`StoreError::NotCached`].
+    pub fn locate_in(&self, cache: &Path) -> Result<PathBuf, StoreError> {
+        Store::at(cache).locate(self)
+    }
+
+    /// Hash every file of a complete pack on disk.
+    pub fn verify_in(&self, cache: &Path) -> Result<(), StoreError> {
+        Store::at(cache).verify(self)
+    }
+
+    /// Fetch what is missing over HTTPS: the one call that uses the network.
+    #[cfg(feature = "download")]
+    pub fn fetch_in(&self, cache: &Path) -> Result<PathBuf, StoreError> {
+        Store::at(cache).fetch(self)
+    }
+}
+
 /// A cache directory of model packs.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -524,5 +556,18 @@ mod tests {
         assert_eq!(s.path(&PACK, "a.bin"), PathBuf::from("/x/y/t/p/a.bin"));
         let d = Store::for_app("chws-test-app", &["CHWS_TEST_UNSET_VARIABLE"]);
         assert!(d.root().ends_with("chws-test-app") || d.root().ends_with(".chws-test-app-cache"));
+    }
+
+    #[test]
+    fn a_pack_answers_for_a_cache_directory_like_the_store() {
+        let (pack, src) = pack_with_real_hashes();
+        let c = tmp("packin");
+        assert!(!pack.is_cached_in(&c));
+        assert!(matches!(pack.locate_in(&c), Err(StoreError::NotCached(_))));
+        Store::at(&c).fetch_from(&pack, &src).unwrap();
+        assert!(pack.is_cached_in(&c));
+        assert_eq!(pack.locate_in(&c).unwrap(), pack.dir_in(&c));
+        assert_eq!(pack.dir_in(&c), Store::at(&c).dir(&pack));
+        pack.verify_in(&c).unwrap();
     }
 }

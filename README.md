@@ -33,7 +33,7 @@ cnnx (onnx), request auto: running on webgpu
 
 | crate | state | build needs |
 |---|---|---|
-| `chws` | complete; 61 tests; builds for `wasm32-unknown-unknown` | Rust. `download` feature: ureq + rustls |
+| `chws` | complete; 74 tests; builds for `wasm32-unknown-unknown` | Rust. `download` feature: ureq + rustls |
 | `cnnx` | working: ONNX Runtime with cmbd's execution providers; CPU measured, WebGPU measured on the RX 6800 | Rust; the prebuilt static ONNX Runtime is fetched at build time (default) |
 | `cggf` | working for embedding models behind `--features llama`; CPU measured | cmake, a C++ compiler, libclang |
 | `cmlx` | interface, the Apple-silicon rule and a clear "not available on this platform"; no MLX call | Rust |

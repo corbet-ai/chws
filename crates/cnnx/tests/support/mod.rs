@@ -238,3 +238,33 @@ pub fn cases() -> Vec<Case> {
         })
         .collect()
 }
+
+/// `y = Identity(x)` with `x` f32 `[n]`: the cheapest model there is, so that
+/// the cost of moving a large tensor in and out is what is measured.
+pub fn identity_model_bytes() -> Vec<u8> {
+    let mut g = Vec::new();
+    field_bytes(1, &node("Identity", "id", &["x"], &["y"], &[]), &mut g);
+    field_str(2, "identity", &mut g);
+    field_bytes(11, &value_info("x", 1, &[None]), &mut g);
+    field_bytes(12, &value_info("y", 1, &[None]), &mut g);
+    let mut opset = Vec::new();
+    field_str(1, "", &mut opset);
+    field_varint(2, 13, &mut opset);
+    let mut m = Vec::new();
+    field_varint(1, 8, &mut m);
+    field_str(2, "chws-tests", &mut m);
+    field_bytes(7, &g, &mut m);
+    field_bytes(8, &opset, &mut m);
+    m
+}
+
+pub fn write_identity(tag: &str) -> PathBuf {
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out"));
+    let dir = base.join(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("identity.onnx");
+    std::fs::write(&p, identity_model_bytes()).unwrap();
+    p
+}

@@ -23,6 +23,9 @@ chws
                trait Session  { inputs, outputs, run(&[(name, &Tensor)], &[wanted]) -> Vec<(name, Tensor)> }
   select       select(request, platform, &backend, model_file, opts, verify)
                  -> (Box<dyn Session>, Selection) | Selection
+               select_with(.., &SelectOptions { auto: AutoPolicy }, verify)   what `auto` means for this model
+               select_set(request, platform, &backend, &[(part, file)], opts, &select_opts,
+                          verify: |&ModelSet, Accelerator|) -> (ModelSet, Selection) | Selection
                Selection.why(): one line per accelerator tried, then the verdict
   format       Format {Onnx, Gguf, Mlx}   Precision {Fp32, Fp16, Q8, Q4, Q4F16}
                Offer { id, format, precision, size }   Machine::detect(platform, hardware, &backends)
@@ -31,9 +34,13 @@ chws
                Rule: plain data (format, precision, os, apple_silicon, best device kind, score, reason)
   store        Pack { id, base_url, files: [FileSpec { name, url_path, sha256, size }], licence }
                Store::at(dir) / Store::for_app(app, env names)   is_cached, locate, verify, fetch
+               Pack::{dir_in, is_cached_in, locate_in, verify_in, fetch_in}(cache_dir)
   conformance  Case { inputs, outputs, expected }   Tolerance { min_cosine, max_abs }
                verifier(cases, tol)  (the canary select runs)    agree_across_devices(...)
                run_suite(backend, platform, model, opts, cases, tol) -> SuiteReport
+               Spec { inputs, expect: [(output, Expect)], relations }  the general form of a Case:
+                 Expect::{Recorded, IntWithin{want, max_abs}, NotSilent{min_peak}, Check(fn)}
+                 spec_verifier, check_specs, agree_across_devices_specs, run_suite_specs
 ```
 
 Rules that carry over from cmbd and are kept:
@@ -72,11 +79,64 @@ MLX wins on Apple silicon, then GGUF, then ONNX; a GPU prefers fp16, a CPU
 q8/q4 and not fp16. The numbers only order; the rule names and reasons are the
 answer. A library may pass its own rule list.
 
-### Multi-file models
+### What `auto` means for a model: `AutoPolicy`
 
-A model of several files (an encoder, a decoder) is selected once: `select` on
-the first file with the canary, then `backend.open(other_file, selection.chosen,
-opts)` for the rest, so all sessions share one accelerator.
+`auto` normally lists the accelerators before the CPU. A small model can be
+slower on a GPU than on the CPU (measured by ctts and cstt on the RX 6800: 2 to
+5 times), and the canary checks correctness, not speed. The library says so
+once per model:
+
+* `AutoPolicy::AcceleratorsFirst` (default), `CpuFirst` (`[cpu, accelerators...]`,
+  so a CPU that fails or gives wrong numbers still falls back) and `CpuOnly`.
+* Passed as `SelectOptions { auto }` to `select_with`, `select_set` and
+  `open_best_with`. `plan_with(request, platform, policy)` is the plan alone.
+* It changes only `auto`. `gpu`, `npu` and a named accelerator are honoured as
+  asked. The record keeps `request = auto` and says why:
+  `cnnx (onnx), request auto (policy: cpu only): running on cpu`. A CPU-only
+  run lists the CPU only: accelerators that were never tried are not listed as
+  attempts.
+
+### Models of several files: `select_set`
+
+A model of several files (an encoder, a decoder; Moonshine is six) is selected
+as one unit. For each accelerator in the plan, **all** files are opened on it
+and the verifier then runs over the whole `ModelSet` (a canary through the
+chain) and is told which accelerator is being tried. A file that fails to open
+on that accelerator, or a chain that gives wrong numbers, refuses the
+accelerator for the whole set (the record names the part:
+`cuda: failed to open: decoder: ...`) and the next one is tried; the parts
+never end up on different devices. `ModelSet::get(part)`, `run(part, ..)`,
+`names()`, `into_parts()`.
+
+### Canaries that are not recordings: `Spec` and `Expect`
+
+A `Case` compares outputs with a recording. A model with a noise or sampling
+output, or an integer output that another device rounds differently, needs a
+bound. A `Spec` has, per named output, an `Expect`: `Recorded` (as a `Case`),
+`IntWithin { want, max_abs }`, `NotSilent { min_peak }`, or `Check(fn)`; and
+named `relations` over all outputs of a run (`Outputs::require`), for example
+"samples = sum of durations times the hop within two frames". Across devices a
+`Spec` compares only what it declares (`Across::Declared`): a bound stays a
+bound, a noisy output is only sanity-checked on the device, a relation is
+checked on the device's own outputs. A `Case` converts (`Spec::from`) and keeps
+its meaning (`Across::AllOutputs`). `compare_int` is the integer comparison on
+its own.
+
+### `Session::run_owned`
+
+Same as `run` but the tensors are given by value; cnnx moves their buffers
+into ONNX Runtime instead of cloning them, and every other back end gets the
+default that calls `run`. Measured with `cargo run --release -p cnnx --example
+owned` (identity model, input buffer cloned by `run`, output copied by both):
+nothing demonstrable up to 4 MiB, about 27 to 30 % less time at 64 MiB (36 to
+41 ms against 26 to 30 ms). Use it for inputs of tens of MiB; the key/value
+caches of the current speech models (hundreds of KiB) gain nothing.
+
+### Multi-file models, by hand
+
+Without `select_set` (a back end other than the selecting one): `select` on the
+first file, then `backend.open(other_file, selection.chosen, opts)` for the
+rest. `select_set` is the form that also checks the chain.
 
 ## How a library uses it
 
@@ -172,7 +232,7 @@ cmbd's `Runner` takes token ids, ctts's takes an `Utterance`, cstt made
 |---|---|
 | `device.rs`, `probe.rs`, `select.rs` | deleted; `chws`. The generic `Backend<R>` is not needed: all runners are `Session` |
 | `ort_env.rs` | `cnnx` (`Loader::load` is `Backend::open`) |
-| `cache.rs` | deleted; `chws::store`: `FileSpec` and `Pack` have the same fields, `Pack::download(cache)` becomes `Store::fetch(&pack)`, `locate`, `verify` and `is_cached` are the same; `default_cache_dir` is `Store::for_app("cstt", &["CSTT_CACHE"])` |
+| `cache.rs` | deleted; `chws::store`: `FileSpec` and `Pack` have the same fields, `Pack::download(cache)` becomes `pack.fetch_in(cache)` (or `Store::fetch(&pack)`), `locate`, `verify` and `is_cached` are `pack.locate_in(cache)` etc. (the `PackExt` workaround goes); `default_cache_dir` is `Store::for_app("cstt", &["CSTT_CACHE"])` |
 | `tensors.rs` | the `ort` conversions live in `cnnx`; cstt builds `chws::Tensor` |
 | `whisper.rs`, `moonshine.rs`, `silero.rs` | stay (they are the model graphs' drivers); `Session::run(&[("name", &tensor)], &[...])` replaces direct `ort` calls. Moonshine's six sessions: `select` on the first (the canary), `backend.open(file, chosen, opts)` for the other five. Whisper's key/value cache: see the copy limit above |
 | `logmel.rs`, `canary.rs` | stay: DSP and the canary audio |
