@@ -261,7 +261,7 @@ pub mod fake {
         }
         fn run(
             &self,
-            _inputs: &[(&str, Tensor)],
+            _inputs: &[(&str, &Tensor)],
             _outputs: &[&str],
         ) -> Result<Vec<(String, Tensor)>, String> {
             Ok(vec![(

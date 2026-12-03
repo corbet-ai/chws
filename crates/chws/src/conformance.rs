@@ -22,7 +22,7 @@ use crate::backend::{Backend, OpenOptions, Session};
 use crate::device::{Accelerator, Platform};
 use crate::format::Precision;
 use crate::probe::Presence;
-use crate::tensor::{Data, Tensor};
+use crate::tensor::{Data, Tensor, named_refs};
 use std::fmt;
 use std::path::Path;
 
@@ -153,11 +153,7 @@ pub fn compare(got: &Tensor, want: &Tensor, tol: Tolerance) -> Result<Agreement,
 }
 
 fn run_case(s: &dyn Session, c: &Case) -> Result<Vec<(String, Tensor)>, String> {
-    let inputs: Vec<(&str, Tensor)> = c
-        .inputs
-        .iter()
-        .map(|(n, t)| (n.as_str(), t.clone()))
-        .collect();
+    let inputs = named_refs(&c.inputs);
     let want: Vec<&str> = c.outputs.iter().map(String::as_str).collect();
     s.run(&inputs, &want)
 }
@@ -374,11 +370,8 @@ pub fn run_suite(
                 Ok(Err(e)) => Ok(e),
             }
         };
-        let renamed: Vec<(&str, Tensor)> = c
-            .inputs
-            .iter()
-            .map(|(_, t)| ("no_such_input", t.clone()))
-            .collect();
+        let renamed: Vec<(&str, &Tensor)> =
+            c.inputs.iter().map(|(_, t)| ("no_such_input", t)).collect();
         add(
             "an unknown input name is an error",
             bad("unknown input", &|| cpu.run(&renamed, &[])),
@@ -393,11 +386,7 @@ pub fn run_suite(
                 }
             }),
         );
-        let real: Vec<(&str, Tensor)> = c
-            .inputs
-            .iter()
-            .map(|(n, t)| (n.as_str(), t.clone()))
-            .collect();
+        let real = named_refs(&c.inputs);
         add(
             "an unknown output name is an error",
             bad("unknown output", &|| cpu.run(&real, &["no_such_output"])),
@@ -501,7 +490,7 @@ mod tests {
         }
         fn run(
             &self,
-            inputs: &[(&str, Tensor)],
+            inputs: &[(&str, &Tensor)],
             outputs: &[&str],
         ) -> Result<Vec<(String, Tensor)>, String> {
             let x = inputs

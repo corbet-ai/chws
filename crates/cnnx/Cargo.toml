@@ -1,5 +1,6 @@
 [package]
 name = "cnnx"
+description = "chws back end for ONNX: ONNX Runtime with the execution providers of cmbd, CPU by default"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,5 +8,35 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Default: the CPU, the prebuilt static ONNX Runtime (a binary that needs
+# nothing beside it but libc and libstdc++) and the model downloader of chws.
+# Accelerators are opt-in, one line in the application's Cargo.toml:
+#   cnnx = { ..., features = ["webgpu"] }
+# A prebuilt ONNX Runtime carries a fixed set of execution providers, so on
+# Linux the sets below are alternatives: build one of `webgpu`, `openvino`,
+# `migraphx`, `cuda` (+`tensorrt`), or use `load-dynamic` with an ONNX Runtime
+# library that has several. See cmbd's docs/accelerators.md for the matrix.
+default = ["download", "static-runtime"]
+download = ["chws/download"]
+
+webgpu = ["ort/webgpu"]
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+directml = ["ort/directml"]
+coreml = ["ort/coreml"]
+openvino = ["ort/openvino"]
+migraphx = ["ort/migraphx"]
+qnn = ["ort/qnn"]
+
+# Do not link ONNX Runtime; load `libonnxruntime` at run time (set
+# `ORT_DYLIB_PATH`). Needed to carry several execution providers in one build.
+load-dynamic = ["ort/load-dynamic"]
+# Fetch the prebuilt static ONNX Runtime at build time (default). Disable it
+# together with `load-dynamic`, or to link your own build with `ORT_LIB_LOCATION`.
+static-runtime = ["ort/download-binaries", "ort/tls-rustls", "ort/copy-dylibs"]
+
 [dependencies]
 chws.workspace = true
+half = "2"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "half"] }

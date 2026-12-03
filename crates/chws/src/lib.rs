@@ -39,4 +39,4 @@ pub use format::{
 pub use probe::{Hardware, Presence, Vendor};
 pub use select::{Attempt, Outcome, Selection, select};
 pub use store::{FileSpec, Pack, Source, Store, StoreError};
-pub use tensor::{DType, Data, Tensor, TensorInfo};
+pub use tensor::{DType, Data, Tensor, TensorInfo, named_refs};

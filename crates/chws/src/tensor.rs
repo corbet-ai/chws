@@ -139,6 +139,12 @@ impl Tensor {
     }
 }
 
+/// Borrow a list of named tensors as the `(&str, &Tensor)` pairs
+/// [`crate::Session::run`] takes.
+pub fn named_refs(v: &[(String, Tensor)]) -> Vec<(&str, &Tensor)> {
+    v.iter().map(|(n, t)| (n.as_str(), t)).collect()
+}
+
 /// What a session says about one of its inputs or outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorInfo {

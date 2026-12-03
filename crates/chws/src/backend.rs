@@ -31,7 +31,7 @@ pub trait Session: Send + Sync {
     /// Unknown or missing names are an `Err`, never a panic.
     fn run(
         &self,
-        inputs: &[(&str, Tensor)],
+        inputs: &[(&str, &Tensor)],
         outputs: &[&str],
     ) -> Result<Vec<(String, Tensor)>, String>;
 
