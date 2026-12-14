@@ -262,3 +262,6 @@ everything product specific.
 3. ctts last.
 
 None of the three was changed by this work.
+Since then `cmbd` (pinned to `30d19ee`) and `ctts` (pinned to `3e5443b`) have
+moved onto `chws` and `cnnx`; the file tables above describe their code as it
+was before the move.
