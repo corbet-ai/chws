@@ -12,7 +12,10 @@
 //! everything works offline. A file that is present with the right size counts
 //! as present; a fetch is hashed while it is written and only then moved into
 //! place, so a failed or interrupted transfer never leaves a file that looks
-//! complete.
+//! complete. Every transfer writes its own partial file, so threads and
+//! processes that fetch the same pack at the same time do not disturb each
+//! other: each file is placed by an atomic rename of verified bytes, and of
+//! several identical renames the last simply replaces the others.
 //!
 //! The transport is a [`Source`]. With the `download` feature [`HttpSource`]
 //! is one; tests use a local one and need no network.
@@ -21,6 +24,11 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Numbers the partial files of this process, so that two transfers of one
+/// file never write the same path.
+static PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// One file of a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +259,18 @@ impl Store {
                 continue;
             }
             let url = pack.url(f);
-            let part = dir.join(format!("{}.part", f.name));
+            // A path of its own for every transfer. With one shared
+            // `<name>.part`, a second fetcher of the same file (another test
+            // thread, another process) truncated the first one's bytes and
+            // then failed its rename, because the first had already moved the
+            // file into place. The leftover of a killed process is a `*.part`
+            // file that nothing reads and that may be deleted.
+            let part = dir.join(format!(
+                "{}.{}.{}.part",
+                f.name,
+                std::process::id(),
+                PARTS.fetch_add(1, Ordering::Relaxed)
+            ));
             if let Some(parent) = part.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| dl(e.to_string()))?;
             }
@@ -365,6 +384,20 @@ mod tests {
         d
     }
 
+    /// Every `*.part` file below `dir`, however deep.
+    fn partial_files(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                found.extend(partial_files(&p));
+            } else if p.extension().is_some_and(|x| x == "part") {
+                found.push(p);
+            }
+        }
+        found
+    }
+
     /// Serves fixed bodies by URL and counts the requests.
     struct Local {
         bodies: HashMap<String, Vec<u8>>,
@@ -454,7 +487,7 @@ mod tests {
         s.fetch_from(&pack, &src).unwrap();
         assert_eq!(src.asked.borrow().len(), 2);
         // And no .part file is left behind.
-        assert!(!s.path(&pack, "a.bin.part").exists());
+        assert_eq!(partial_files(&s.dir(&pack)), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -469,7 +502,7 @@ mod tests {
         assert!(matches!(e, StoreError::Download(_)));
         assert!(e.to_string().contains("checksum mismatch"), "{e}");
         assert!(!s.path(&pack, "a.bin").exists());
-        assert!(!s.path(&pack, "a.bin.part").exists());
+        assert_eq!(partial_files(&s.dir(&pack)), Vec::<PathBuf>::new());
         assert!(!s.is_cached(&pack));
     }
 
@@ -486,7 +519,7 @@ mod tests {
             e.to_string().contains("more than the declared 3 bytes"),
             "{e}"
         );
-        assert!(!s.path(&pack, "a.bin.part").exists());
+        assert_eq!(partial_files(&s.dir(&pack)), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -499,8 +532,76 @@ mod tests {
         // The first file arrived whole and stays; the second never existed.
         assert!(s.path(&pack, "a.bin").exists());
         assert!(!s.path(&pack, "sub/b.bin").exists());
-        assert!(!s.path(&pack, "sub/b.bin.part").exists());
+        assert_eq!(partial_files(&s.dir(&pack)), Vec::<PathBuf>::new());
         assert!(!s.is_cached(&pack));
+    }
+
+    /// Serves one body and holds every reader at the end of its stream until
+    /// all of them have got there, so that every fetcher of the file is fully
+    /// written and about to move it into place at the same moment.
+    struct AtTheEnd {
+        body: Vec<u8>,
+        gate: std::sync::Arc<std::sync::Barrier>,
+    }
+    struct Held {
+        data: std::io::Cursor<Vec<u8>>,
+        gate: std::sync::Arc<std::sync::Barrier>,
+        waited: bool,
+    }
+    impl Read for Held {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.data.read(buf)?;
+            if n == 0 && !self.waited {
+                self.waited = true;
+                self.gate.wait();
+            }
+            Ok(n)
+        }
+    }
+    impl Source for AtTheEnd {
+        fn open(&self, _url: &str) -> Result<Box<dyn Read>, String> {
+            Ok(Box::new(Held {
+                data: std::io::Cursor::new(self.body.clone()),
+                gate: self.gate.clone(),
+                waited: false,
+            }))
+        }
+    }
+
+    #[test]
+    fn fetchers_of_one_pack_at_the_same_time_all_succeed() {
+        // Test threads, or two processes, that fetch the same missing pack
+        // together: each must end with the file in place, whoever places it.
+        static ONE: [FileSpec; 1] = [FileSpec {
+            name: "a.bin",
+            url_path: "a.bin",
+            sha256: ABC,
+            size: 3,
+        }];
+        let pack = Pack {
+            id: "t/one",
+            base_url: "https://example.invalid/m/rev1",
+            files: &ONE,
+            licence: "MIT",
+        };
+        const FETCHERS: usize = 4;
+        let src = AtTheEnd {
+            body: b"abc".to_vec(),
+            gate: std::sync::Arc::new(std::sync::Barrier::new(FETCHERS)),
+        };
+        let s = Store::at(tmp("together"));
+        std::thread::scope(|scope| {
+            let all: Vec<_> = (0..FETCHERS)
+                .map(|_| scope.spawn(|| s.fetch_from(&pack, &src)))
+                .collect();
+            for one in all {
+                one.join().unwrap().unwrap();
+            }
+        });
+        assert!(s.is_cached(&pack));
+        s.verify(&pack).unwrap();
+        assert_eq!(std::fs::read(s.path(&pack, "a.bin")).unwrap(), b"abc");
+        assert_eq!(partial_files(&s.dir(&pack)), Vec::<PathBuf>::new());
     }
 
     #[test]
