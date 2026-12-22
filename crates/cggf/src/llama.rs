@@ -248,7 +248,7 @@ fn scored(s: &GgufSession, prompt: &[LlamaToken], answers: &[usize]) -> Result<V
         .add_sequence(prompt, 0, false)
         .map_err(|e| e.to_string())?;
     ctx.decode(&mut batch).map_err(|e| e.to_string())?;
-    let logits = ctx.get_logits_ith(prompt.len() as i32 - 1);
+    let logits = ctx.logits_ith(prompt.len() as i32 - 1);
     let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let total: f64 = logits.iter().map(|&l| f64::from(l - top).exp()).sum();
     let norm = total.ln();

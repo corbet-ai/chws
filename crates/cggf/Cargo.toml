@@ -22,7 +22,10 @@ metal = ["llama", "llama-cpp-2/metal"]
 
 [dependencies]
 chws.workspace = true
-llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["openmp"], optional = true }
+# A git commit (llama.cpp 1579b02) until a release after 0.1.161 is published:
+# the llama.cpp of 0.1.161 cannot load hybrid Qwen 3.5 files with the tensor
+# `ssm_beta_alpha`.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs.git", rev = "fb453e222eb4be31d09e9908af2e3124495bcc3e", default-features = false, features = ["openmp"], optional = true }
 
 [dev-dependencies]
 chws = { workspace = true, features = ["download"] }
