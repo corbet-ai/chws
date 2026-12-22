@@ -15,9 +15,120 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::{LlamaBackendDeviceType, list_llama_ggml_backend_devices};
+use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// The commit of `llama-cpp-rs` the workspace patches in; a test holds it to
+/// `Cargo.lock`.
+const LLAMA_CPP_RS: &str = "fb453e222eb4be31d09e9908af2e3124495bcc3e";
+
+/// The llama.cpp that commit of the binding carries (its submodule). The
+/// binding is chosen by the workspace that builds, so only the compiled library
+/// can say which engine it is; it must say this one.
+const LLAMA_CPP: &str = "1579b02545274244eb159d204218d8dfab37baf0";
+
+unsafe extern "C" {
+    // Of the ggml that llama-cpp-sys-2 links: static strings.
+    fn ggml_version() -> *const std::ffi::c_char;
+    fn ggml_commit() -> *const std::ffi::c_char;
+}
+
+/// Which engine computes: the pinned binding, and what the compiled library
+/// says of itself. An error when that is not the pinned llama.cpp: built without
+/// its git history ("unknown"), changed locally ("-dirty") or another commit,
+/// two engines could answer to one name.
+fn engine() -> Result<String, String> {
+    // SAFETY: both return a pointer to a NUL-terminated string literal.
+    let (version, commit) = unsafe {
+        (
+            std::ffi::CStr::from_ptr(ggml_version()),
+            std::ffi::CStr::from_ptr(ggml_commit()),
+        )
+    };
+    engine_name(&version.to_string_lossy(), &commit.to_string_lossy())
+}
+
+/// `commit` is an abbreviation of a length that git chooses.
+fn engine_name(version: &str, commit: &str) -> Result<String, String> {
+    if commit.len() < 7 || !LLAMA_CPP.starts_with(commit) {
+        return Err(format!(
+            "the compiled llama.cpp says it is {commit:?}, not {LLAMA_CPP}: \
+             its vectors cannot be named"
+        ));
+    }
+    Ok(format!(
+        "llama-cpp-rs:{LLAMA_CPP_RS},ggml:{version}+{commit}"
+    ))
+}
+
+/// Which file, and in which state: to notice that a path holds another file or
+/// other content than before. Outside Unix only size and time are known, so
+/// there the hash is taken when the model is opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    /// Device, inode, and change time in seconds and nanoseconds.
+    #[cfg(unix)]
+    file: (u64, u64, i64, i64),
+}
+
+fn stamp_of(m: std::io::Result<std::fs::Metadata>, file: &Path) -> Result<Stamp, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", file.display());
+    let m = m.map_err(fail)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(Stamp {
+        len: m.len(),
+        modified: m.modified().map_err(fail)?,
+        #[cfg(unix)]
+        file: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+    })
+}
+
+/// The stamp of what `file` leads to.
+fn stamp(file: &Path) -> Result<Stamp, String> {
+    stamp_of(std::fs::metadata(file), file)
+}
+
+/// The files of a model: `file`, and for a split one (`…-00001-of-00003.gguf`)
+/// all its parts.
+fn parts(file: &Path) -> Vec<PathBuf> {
+    let split = || {
+        let name = file.file_name()?.to_str()?.strip_suffix(".gguf")?;
+        let (head, total) = name.rsplit_once("-of-")?;
+        let (head, first) = head.rsplit_once('-')?;
+        let n: u32 = total.parse().ok()?;
+        (first == "00001" && total.len() == 5).then(|| {
+            (1..=n)
+                .map(|i| file.with_file_name(format!("{head}-{i:05}-of-{total}.gguf")))
+                .collect::<Vec<_>>()
+        })
+    };
+    split().unwrap_or_else(|| vec![file.to_path_buf()])
+}
+
+/// The SHA-256 of the model's files, in order, as one stream. An error when a
+/// file read is not the one that was stamped.
+fn sha256(files: &[(PathBuf, Stamp)]) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    for (f, then) in files {
+        let fail = |e: std::io::Error| format!("{}: {e}", f.display());
+        let mut open = std::fs::File::open(f).map_err(fail)?;
+        // Asked of the open file, before and after: a link led elsewhere or a
+        // write during the reading does not slip through.
+        let same = |open: &std::fs::File| match stamp_of(open.metadata(), f)? == *then {
+            true => Ok(()),
+            false => Err(format!("{}: changed since it was loaded", f.display())),
+        };
+        same(&open)?;
+        std::io::copy(&mut open, &mut hash).map_err(fail)?;
+        same(&open)?;
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
 
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
 
@@ -91,18 +202,28 @@ impl Cggf {
         if !model.exists() {
             return Err(format!("{}: no such file", model.display()));
         }
+        let files = parts(model)
+            .into_iter()
+            .map(|f| stamp(&f).map(|s| (f, s)))
+            .collect::<Result<Vec<_>, _>>()?;
         let m = LlamaModel::load_from_file(be, model, &params)
             .map_err(|e| format!("{}: {e}", model.display()))?;
         // An embedding model says how it pools; a language model does not.
         let arch = m.meta_val_str("general.architecture").unwrap_or_default();
         let language = m.meta_val_str(&format!("{arch}.pooling_type")).is_err();
-        Ok(GgufSession {
+        let session = GgufSession {
             model: Arc::new(m),
+            files,
+            space: OnceLock::new(),
             language,
             accelerator: a,
             threads: opts.threads,
             lock: Mutex::new(()),
-        })
+        };
+        // Without a file identity, a later hash could be of another file.
+        #[cfg(not(unix))]
+        let _ = session.space();
+        Ok(session)
     }
 }
 
@@ -198,6 +319,9 @@ impl Backend for Cggf {
 pub struct GgufSession {
     model: Arc<LlamaModel>,
     language: bool,
+    /// The model's files as they were when it was loaded.
+    files: Vec<(PathBuf, Stamp)>,
+    space: OnceLock<Result<String, String>>,
     accelerator: Accelerator,
     threads: usize,
     lock: Mutex<()>,
@@ -318,6 +442,20 @@ fn pooled(s: &GgufSession, rows: &[Vec<LlamaToken>]) -> Result<Vec<Vec<f32>>, St
 }
 
 impl Session for GgufSession {
+    fn space(&self) -> Result<Option<String>, String> {
+        if self.language {
+            return Ok(None);
+        }
+        self.space
+            .get_or_init(|| {
+                let engine = engine()?;
+                let hash = sha256(&self.files)?;
+                Ok(format!("gguf:sha256:{hash};{engine}"))
+            })
+            .clone()
+            .map(Some)
+    }
+
     fn inputs(&self) -> Vec<TensorInfo> {
         let mut inputs = vec![
             TensorInfo {
@@ -455,5 +593,84 @@ impl Session for GgufSession {
         let flat: Vec<f32> = vecs.into_iter().flatten().collect();
         let t = Tensor::f32(vec![b, w], flat).map_err(|e| e.to_string())?;
         Ok(vec![("embedding".to_string(), t)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_engine_name_is_the_locked_one() {
+        let lock =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+                .unwrap();
+        assert!(
+            lock.contains(&format!("?rev={LLAMA_CPP_RS}#{LLAMA_CPP_RS}")),
+            "Cargo.lock patches in another llama-cpp-rs than the space name says"
+        );
+        let e = engine().unwrap();
+        assert!(e.starts_with("llama-cpp-rs:"), "{e}");
+    }
+
+    #[test]
+    fn only_the_pinned_llama_cpp_gets_a_name() {
+        for commit in [&LLAMA_CPP[..7], &LLAMA_CPP[..9], LLAMA_CPP] {
+            let name = engine_name("1.2.0", commit).unwrap();
+            assert!(name.ends_with(&format!("ggml:1.2.0+{commit}")), "{name}");
+        }
+        let dirty = format!("{}-dirty", &LLAMA_CPP[..9]);
+        for commit in ["unknown", "", "1579b0", "0123456789", &dirty] {
+            let e = engine_name("1.2.0", commit).unwrap_err();
+            assert!(e.contains("cannot be named"), "{e}");
+        }
+    }
+
+    /// Two files of one size and time, as a model store holds them, and a link
+    /// led from the first to the second.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_led_elsewhere_is_not_the_loaded_file() {
+        let dir = std::env::temp_dir().join(format!("cggf-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, link) = (dir.join("a"), dir.join("b"), dir.join("link"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"two").unwrap();
+        let time = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let loaded = [(link.clone(), stamp(&link).unwrap())];
+        assert_eq!(sha256(&loaded).unwrap(), sha256(&loaded).unwrap());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        let now = stamp(&link).unwrap();
+        assert_eq!((now.len, now.modified), (loaded[0].1.len, time));
+        let e = sha256(&loaded).unwrap_err();
+        assert!(e.contains("changed since it was loaded"), "{e}");
+        for f in [&link, &a, &b] {
+            std::fs::remove_file(f).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_split_model_is_all_its_parts() {
+        let all = parts(Path::new("/m/x-00001-of-00002.gguf"));
+        assert_eq!(
+            all,
+            [
+                PathBuf::from("/m/x-00001-of-00002.gguf"),
+                PathBuf::from("/m/x-00002-of-00002.gguf")
+            ]
+        );
+        assert_eq!(
+            parts(Path::new("/m/x-v1.gguf")),
+            [PathBuf::from("/m/x-v1.gguf")]
+        );
     }
 }

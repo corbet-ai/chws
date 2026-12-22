@@ -137,3 +137,8 @@ fn calls_that_cannot_be_scored_are_errors() {
     let long = ids(&vec![504; 9000]);
     assert!(run(&[("input_ids", &long), ("answer_ids", &a)], &[]).contains("trained"));
 }
+
+#[test]
+fn a_language_model_names_no_vector_space() {
+    assert_eq!(open().space(), Ok(None));
+}

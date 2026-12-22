@@ -31,6 +31,12 @@ not run.
   the first build of llama.cpp took 75 s with 8 jobs on this machine; ggml is
   linked statically; the binary needs libstdc++ and libgomp (OpenMP, the
   default `openmp` feature) at run time.
+* An embedder names the space of its vectors (`Session::space`: model file
+  SHA-256 and engine build). Another name means rebuild, never mix: between
+  llama-cpp-2 0.1.161 and the patched commit the vectors of four embedding
+  files changed (cosine to the old ones down to 0.9995). Only the pinned
+  llama.cpp gets a name: a build from source without its git history gets an
+  error.
 * Serves **embedding models**: `input_ids` (+ optional `attention_mask`) in,
   pooled `embedding` out.
 * Scores **answer tokens** of language models: `input_ids` (one prompt) and

@@ -46,6 +46,16 @@ pub trait Session: Send + Sync {
         self.run(&crate::tensor::named_refs(&inputs), outputs)
     }
 
+    /// The name of the space this session's vectors live in, where the back
+    /// end says it (an embedder): the model file and the engine build. Vectors
+    /// of two names are never compared or stored together; a store that holds
+    /// another name is rebuilt. It is not the device: devices agree within a
+    /// [`Tolerance`](crate::conformance::Tolerance). `Ok(None)` where the back
+    /// end names none. The first call may read the whole model file.
+    fn space(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     /// Finish and return the runtime's profile of every run so far (JSON), when
     /// profiling was asked for in [`OpenOptions::profile`].
     fn end_profile(&self) -> Option<String> {

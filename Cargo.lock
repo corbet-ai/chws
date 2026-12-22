@@ -53,6 +53,7 @@ version = "0.0.0"
 dependencies = [
  "chws",
  "llama-cpp-2",
+ "sha2",
 ]
 
 [[package]]

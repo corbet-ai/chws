@@ -24,6 +24,12 @@
 //! |---|---|---|
 //! | `embedding` | f32 | `[batch, n_embd]`, pooled as the model says (mean, CLS, last) |
 //!
+//! An embedding session names the space of its vectors
+//! ([`Session::space`](chws::Session::space)): the SHA-256 of the model file
+//! and the engine build. Vectors of another name are not comparable; llama.cpp
+//! builds do differ. A llama.cpp that does not say it is the pinned commit (built
+//! without its git history, or changed) gives an error instead of a name.
+//!
 //! A **language model**, asked which token it would write next:
 //!
 //! | input | type | shape |

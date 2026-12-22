@@ -14,7 +14,7 @@ publish.workspace = true
 # compiled from source by cmake (needs cmake, a C++ compiler and libclang for
 # bindgen; see docs/BACKENDS.md). One more feature per GPU method, as in cnnx.
 default = []
-llama = ["dep:llama-cpp-2"]
+llama = ["dep:llama-cpp-2", "dep:sha2"]
 vulkan = ["llama", "llama-cpp-2/vulkan"]
 cuda = ["llama", "llama-cpp-2/cuda"]
 rocm = ["llama", "llama-cpp-2/rocm"]
@@ -22,6 +22,7 @@ metal = ["llama", "llama-cpp-2/metal"]
 
 [dependencies]
 chws.workspace = true
+sha2 = { workspace = true, optional = true }
 # 0.1.162 is not published yet: the workspace root patches it from git (see
 # there). A workspace that depends on `cggf` needs the same patch.
 llama-cpp-2 = { version = "0.1.162", default-features = false, features = ["openmp"], optional = true }

@@ -170,6 +170,28 @@ fn a_causal_model_takes_rows_of_different_lengths_in_one_call() {
 }
 
 #[test]
+fn an_embedder_names_its_space_by_model_file_and_engine() {
+    let space = |pack| {
+        chws::Session::space(&open(pack, Accelerator::Cpu))
+            .unwrap()
+            .unwrap()
+    };
+    let (q8, f16) = (space(&Q8), space(&F16));
+    assert!(
+        q8.starts_with(&format!("gguf:sha256:{};llama-cpp-rs:", Q8_FILES[0].sha256)),
+        "{q8}"
+    );
+    assert!(f16.contains(F16_FILES[0].sha256), "{f16}");
+    // The same engine, another file: another space.
+    assert_ne!(q8, f16);
+    assert_eq!(
+        q8.split_once(';').unwrap().1,
+        f16.split_once(';').unwrap().1
+    );
+    println!("{q8}");
+}
+
+#[test]
 fn quantised_and_half_precision_files_agree_within_the_q8_bar() {
     let q = embed(&open(&Q8, Accelerator::Cpu), &TEXTS);
     let h = embed(&open(&F16, Accelerator::Cpu), &TEXTS);
