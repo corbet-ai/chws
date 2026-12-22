@@ -93,12 +93,46 @@ impl Cggf {
         }
         let m = LlamaModel::load_from_file(be, model, &params)
             .map_err(|e| format!("{}: {e}", model.display()))?;
+        // An embedding model says how it pools; a language model does not.
+        let arch = m.meta_val_str("general.architecture").unwrap_or_default();
+        let language = m.meta_val_str(&format!("{arch}.pooling_type")).is_err();
         Ok(GgufSession {
             model: Arc::new(m),
+            language,
             accelerator: a,
             threads: opts.threads,
             lock: Mutex::new(()),
         })
+    }
+}
+
+/// The vocabulary of a GGUF file, without its weights.
+pub struct GgufVocab {
+    model: LlamaModel,
+}
+
+impl GgufVocab {
+    pub fn open(model: &Path) -> Result<GgufVocab, String> {
+        let be = backend()?;
+        if !model.exists() {
+            return Err(format!("{}: no such file", model.display()));
+        }
+        let params = LlamaModelParams::default().with_vocab_only(true);
+        let model = LlamaModel::load_from_file(be, model, &params)
+            .map_err(|e| format!("{}: {e}", model.display()))?;
+        Ok(GgufVocab { model })
+    }
+
+    /// Token ids of `text`, with no token added around it. With `markers`,
+    /// the text of a special token (a chat marker) is that token; without, it
+    /// is ordinary text, so that text from outside cannot forge one.
+    pub fn encode(&self, text: &str, markers: bool) -> Vec<i64> {
+        self.model
+            .vocab()
+            .tokenize(text.as_bytes(), false, markers)
+            .into_iter()
+            .map(|t| i64::from(t.0))
+            .collect()
     }
 }
 
@@ -155,13 +189,15 @@ impl Backend for Cggf {
     }
 }
 
-/// An embedding model opened by ggml on one accelerator.
+/// A model opened by ggml on one accelerator: an embedding model, or a
+/// language model asked for the scores of a few tokens.
 ///
 /// The ggml context is created for each call and dropped after it: it borrows
 /// the model, and a call is far longer than creating it. Calls on one session
 /// run one after another.
 pub struct GgufSession {
     model: Arc<LlamaModel>,
+    language: bool,
     accelerator: Accelerator,
     threads: usize,
     lock: Mutex<()>,
@@ -188,6 +224,38 @@ impl GgufSession {
             .map(|t| i64::from(t.0))
             .collect()
     }
+}
+
+/// The log-probability of each of `answers` as the token after `prompt`, from
+/// a softmax over the whole vocabulary.
+fn scored(s: &GgufSession, prompt: &[LlamaToken], answers: &[usize]) -> Result<Vec<f32>, String> {
+    let be = backend()?;
+    let len = prompt.len() as u32;
+    // The whole prompt goes in one micro-batch: a model with non-causal
+    // attention needs that, and ggml aborts the process otherwise.
+    let mut cp = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(len))
+        .with_n_batch(len)
+        .with_n_ubatch(len);
+    if s.threads > 0 {
+        cp = cp
+            .with_n_threads(s.threads as i32)
+            .with_n_threads_batch(s.threads as i32);
+    }
+    let mut ctx = s.model.new_context(be, cp).map_err(|e| e.to_string())?;
+    let mut batch = LlamaBatch::new(prompt.len(), 1);
+    batch
+        .add_sequence(prompt, 0, false)
+        .map_err(|e| e.to_string())?;
+    ctx.decode(&mut batch).map_err(|e| e.to_string())?;
+    let logits = ctx.get_logits_ith(prompt.len() as i32 - 1);
+    let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let total: f64 = logits.iter().map(|&l| f64::from(l - top).exp()).sum();
+    let norm = total.ln();
+    Ok(answers
+        .iter()
+        .map(|&a| (f64::from(logits[a] - top) - norm) as f32)
+        .collect())
 }
 
 fn pooled(s: &GgufSession, rows: &[Vec<LlamaToken>]) -> Result<Vec<Vec<f32>>, String> {
@@ -248,7 +316,7 @@ fn pooled(s: &GgufSession, rows: &[Vec<LlamaToken>]) -> Result<Vec<Vec<f32>>, St
 
 impl Session for GgufSession {
     fn inputs(&self) -> Vec<TensorInfo> {
-        vec![
+        let mut inputs = vec![
             TensorInfo {
                 name: "input_ids".into(),
                 dtype: Some(DType::I64),
@@ -259,14 +327,27 @@ impl Session for GgufSession {
                 dtype: Some(DType::I64),
                 shape: vec![None, None],
             },
-        ]
+        ];
+        if self.language {
+            inputs.push(TensorInfo {
+                name: "answer_ids".into(),
+                dtype: Some(DType::I64),
+                shape: vec![None],
+            });
+        }
+        inputs
     }
 
     fn outputs(&self) -> Vec<TensorInfo> {
+        let (name, width) = if self.language {
+            ("answer_logprobs", None)
+        } else {
+            ("embedding", Some(self.n_embd()))
+        };
         vec![TensorInfo {
-            name: "embedding".into(),
+            name: name.into(),
             dtype: Some(DType::F32),
-            shape: vec![None, Some(self.n_embd())],
+            shape: vec![None, width],
         }]
     }
 
@@ -275,17 +356,19 @@ impl Session for GgufSession {
         inputs: &[(&str, &Tensor)],
         outputs: &[&str],
     ) -> Result<Vec<(String, Tensor)>, String> {
+        let names: Vec<String> = self.inputs().into_iter().map(|i| i.name).collect();
         for (n, _) in inputs {
-            if !matches!(*n, "input_ids" | "attention_mask") {
+            if !names.iter().any(|x| x == n) {
                 return Err(format!(
-                    "the model has no input {n:?}; its inputs are [\"input_ids\", \"attention_mask\"]"
+                    "the model has no input {n:?}; its inputs are {names:?}"
                 ));
             }
         }
+        let output = self.outputs().remove(0).name;
         for o in outputs {
-            if *o != "embedding" {
+            if *o != output {
                 return Err(format!(
-                    "the model has no output {o:?}; its outputs are [\"embedding\"]"
+                    "the model has no output {o:?}; its outputs are [{output:?}]"
                 ));
             }
         }
@@ -332,10 +415,38 @@ impl Session for GgufSession {
             }
             rows.push(row);
         }
+        let answers = if self.language {
+            let t = find("answer_ids").ok_or("input \"answer_ids\" is missing")?;
+            let (Data::I64(v), 1) = (&t.data, t.shape.len()) else {
+                return Err("answer_ids must be i64 [answers]".into());
+            };
+            if let Some(id) = v.iter().find(|&&i| i < 0 || i >= i64::from(n_vocab)) {
+                return Err(format!(
+                    "token id {id} is outside the vocabulary of {n_vocab}"
+                ));
+            }
+            if v.is_empty() {
+                return Err("answer_ids is empty".into());
+            }
+            Some(v.iter().map(|&i| i as usize).collect::<Vec<_>>())
+        } else {
+            None
+        };
         let _one_at_a_time = self
             .lock
             .lock()
             .map_err(|_| "session lock poisoned".to_string())?;
+        if let Some(answers) = answers {
+            let [prompt] = rows.as_slice() else {
+                return Err(format!("one prompt per call, got {b}"));
+            };
+            if prompt.is_empty() {
+                return Err("the prompt has no tokens".into());
+            }
+            let scores = scored(self, prompt, &answers)?;
+            let t = Tensor::f32(vec![1, scores.len()], scores).map_err(|e| e.to_string())?;
+            return Ok(vec![("answer_logprobs".to_string(), t)]);
+        }
         let vecs = pooled(self, &rows)?;
         let w = self.n_embd();
         let flat: Vec<f32> = vecs.into_iter().flatten().collect();

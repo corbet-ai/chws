@@ -204,7 +204,8 @@ Known limits of the interface:
   Whisper-class decoders is **not measured**; if it matters the answer is an
   opaque-state variant of `run`, not a different interface.
 * Streaming (stateful) models carry their state as ordinary inputs and outputs.
-* GGUF serves embedding models only (see BACKENDS.md); MLX is not implemented.
+* GGUF serves embedding models and answer-token scores (see BACKENDS.md); MLX is
+  not implemented.
 
 ## Porting note: cmbd, ctts, cstt
 

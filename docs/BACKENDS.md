@@ -10,7 +10,7 @@ not run.
 | format | holds | so a generic "tensors in, tensors out" back end is |
 |---|---|---|
 | ONNX | the compute graph and the weights | natural: the file says what to compute (`cnnx`) |
-| GGUF | weights, a vocabulary and an architecture *name* | possible only for architectures the runtime knows: ggml implements them, so `cggf` serves the one task that is the same for all of them, an embedding model |
+| GGUF | weights, a vocabulary and an architecture *name* | possible only for architectures the runtime knows: ggml implements them, so `cggf` serves the one task that is the same for all of them: an embedding model, or the scores of answer tokens of a language model |
 | MLX | arrays (safetensors) in the MLX ecosystem, no graph | not possible from weights alone: the compute is Python (`mlx-lm`) or Rust code per architecture. MLX can *export a function graph to a file* and import it again (`mlx_export_function`, `mlx_imported_function_apply` in mlx-c), which is the ONNX-like route and the one `cmlx` should take |
 
 ## GGUF
@@ -32,9 +32,17 @@ not run.
   linked statically; the binary needs libstdc++ and libgomp (OpenMP, the
   default `openmp` feature) at run time.
 * Serves **embedding models**: `input_ids` (+ optional `attention_mask`) in,
-  pooled `embedding` out. Text generation (logits and a decoding loop) and GGUF
-  speech models are not covered: they need an autoregressive loop that does not
-  fit one `run`.
+  pooled `embedding` out.
+* Scores **answer tokens** of language models: `input_ids` (one prompt) and
+  `answer_ids` in, `answer_logprobs` out, the log-softmax over the whole
+  vocabulary after the last prompt token. The prompt goes through in one
+  micro-batch with a new context per call, which also serves models with
+  non-causal attention. Checked against `llama-server` of llama.cpp b13558 on
+  the CPU (SmolLM2-135M f16, within 0.01; quantised files differ by up to 0.2 with
+  the processor's kernels, in the server too). `GgufVocab` reads the vocabulary
+  without the weights.
+* Text generation (a decoding loop) and GGUF speech models are not covered:
+  they need an autoregressive loop that does not fit one `run`.
 * Measured with all-MiniLM-L6-v2 (Apache-2.0, `second-state` GGUF conversion at
   a pinned revision) on the CPU: q8 against f16 cosine 0.9996 to 0.9997 on four
   sentences; a batch of two sentences equals the two sentences one by one

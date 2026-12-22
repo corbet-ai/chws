@@ -35,7 +35,7 @@ cnnx (onnx), request auto: running on webgpu
 |---|---|---|
 | `chws` | complete; builds for `wasm32-unknown-unknown` | Rust. `download` feature: ureq + rustls |
 | `cnnx` | working: ONNX Runtime with cmbd's execution providers; CPU measured, WebGPU measured on the RX 6800 | Rust; the prebuilt static ONNX Runtime is fetched at build time (default) |
-| `cggf` | working for embedding models behind `--features llama`; CPU measured | cmake, a C++ compiler, libclang |
+| `cggf` | working for embedding models and for scores of answer tokens of language models, behind `--features llama`; CPU measured | cmake, a C++ compiler, libclang |
 | `cmlx` | interface, the Apple-silicon rule and a clear "not available on this platform"; no MLX call | Rust |
 
 Read `docs/DESIGN.md` (the interface, how a library uses it, the porting note
@@ -49,7 +49,7 @@ cargo test --workspace                                   # no hardware, no model
 cargo run -p cnnx --example report                       # this machine, this build
 cargo run -p cnnx --example report --features webgpu     # with the GPU provider
 cargo run -p cnnx --example library                      # how a library uses chws
-cargo test -p cggf --features llama                      # fetches 71 MB of public models once into models/
+cargo test -p cggf --features llama                      # fetches 340 MB of public models once into models/
 ```
 
 Model files and measurements stay in the git-ignored `models/` and `out/`.

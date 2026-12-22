@@ -10,9 +10,10 @@
 //! available in this build", and the format rules skip GGUF.
 //!
 //! What a session is here. A GGUF file holds weights and a vocabulary, not a
-//! graph; ggml knows the architectures itself. So this back end serves the one
-//! task that fits "tensors in, tensors out" for every architecture alike: an
-//! **embedding model**.
+//! graph; ggml knows the architectures itself. So this back end serves the two
+//! tasks that fit "tensors in, tensors out" for every architecture alike.
+//!
+//! An **embedding model** (its file says how it pools):
 //!
 //! | input | type | shape |
 //! |---|---|---|
@@ -23,9 +24,21 @@
 //! |---|---|---|
 //! | `embedding` | f32 | `[batch, n_embd]`, pooled as the model says (mean, CLS, last) |
 //!
-//! The vocabulary is the file's, so [`GgufSession::tokenize`] is how a library
-//! gets ids. Text generation (logits and a decoding loop) and speech models in
-//! GGUF are not covered; see `docs/BACKENDS.md`.
+//! A **language model**, asked which token it would write next:
+//!
+//! | input | type | shape |
+//! |---|---|---|
+//! | `input_ids` | i64 | `[1, length]`, one prompt per call |
+//! | `attention_mask` (optional) | i64 | `[1, length]` |
+//! | `answer_ids` | i64 | `[answers]`, the tokens to score |
+//!
+//! | output | type | shape |
+//! |---|---|---|
+//! | `answer_logprobs` | f32 | `[1, answers]`, log-softmax over the whole vocabulary after the last prompt token |
+//!
+//! The vocabulary is the file's: [`GgufSession::tokenize`] gets ids, and
+//! [`GgufVocab`] reads it without the weights. No text is generated, and
+//! speech models in GGUF are not covered; see `docs/BACKENDS.md`.
 //!
 //! Which accelerator runs: ggml reports its devices; an accelerator maps to
 //! the ggml backend of the same name (CUDA, ROCm, Vulkan, Metal), the model is
@@ -35,7 +48,7 @@
 mod llama;
 
 #[cfg(feature = "llama")]
-pub use llama::{Cggf, GgufSession, devices};
+pub use llama::{Cggf, GgufSession, GgufVocab, devices};
 
 #[cfg(not(feature = "llama"))]
 mod stub {
