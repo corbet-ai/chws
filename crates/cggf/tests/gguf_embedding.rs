@@ -132,6 +132,43 @@ fn a_batch_equals_its_rows_one_by_one_and_the_mask_drops_padding() {
     }
 }
 
+/// A causal embedding model keeps a memory between decodes, which BERT models
+/// do not. None small enough to fetch in every run is pinned here, so the file
+/// is named by the caller.
+#[test]
+#[ignore = "needs a causal embedding GGUF; set CHWS_CAUSAL_GGUF"]
+fn a_causal_model_takes_rows_of_different_lengths_in_one_call() {
+    let file = std::env::var_os("CHWS_CAUSAL_GGUF").expect("CHWS_CAUSAL_GGUF");
+    let s = Cggf::new()
+        .open_gguf(file.as_ref(), Accelerator::Cpu, &OpenOptions::default())
+        .unwrap();
+    let single = embed(&s, &TEXTS[..3]);
+    let rows: Vec<Vec<i64>> = TEXTS[..3].iter().map(|t| s.tokenize(t)).collect();
+    let l = rows.iter().map(Vec::len).max().unwrap();
+    assert!(
+        rows.iter().any(|r| r.len() < l),
+        "the rows need two lengths"
+    );
+    let ids = rows
+        .iter()
+        .flat_map(|r| (0..l).map(move |i| *r.get(i).unwrap_or(&0)))
+        .collect();
+    let mask = rows
+        .iter()
+        .flat_map(|r| (0..l).map(move |i| i64::from(i < r.len())))
+        .collect();
+    let ids = Tensor::i64(vec![3, l], ids).unwrap();
+    let mask = Tensor::i64(vec![3, l], mask).unwrap();
+    let out =
+        chws::Session::run(&s, &[("input_ids", &ids), ("attention_mask", &mask)], &[]).unwrap();
+    let w = s.n_embd();
+    let flat = out[0].1.as_f32().unwrap();
+    for (i, want) in single.iter().enumerate() {
+        let c = cos(&flat[i * w..(i + 1) * w], want);
+        assert!(c > 0.9999, "row {i}: cosine {c}");
+    }
+}
+
 #[test]
 fn quantised_and_half_precision_files_agree_within_the_q8_bar() {
     let q = embed(&open(&Q8, Accelerator::Cpu), &TEXTS);

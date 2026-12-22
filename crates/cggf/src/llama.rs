@@ -300,6 +300,9 @@ fn pooled(s: &GgufSession, rows: &[Vec<LlamaToken>]) -> Result<Vec<Vec<f32>>, St
                 .add_sequence(r, k as i32, true)
                 .map_err(|e| e.to_string())?;
         }
+        // A model with a memory (a causal one) would still hold the group
+        // before in the same sequences and refuse this one.
+        ctx.clear_kv_cache();
         ctx.decode(&mut batch).map_err(|e| e.to_string())?;
         for (k, (i, _)) in members.iter().enumerate() {
             out[*i] = ctx
