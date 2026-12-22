@@ -17,7 +17,7 @@ not run.
 
 | route | licence | reaches | what a build needs | verdict |
 |---|---|---|---|---|
-| **`llama-cpp-2` 0.1.161** (utilityai) over `llama-cpp-sys-2` 0.1.161, which vendors llama.cpp | MIT OR Apache-2.0 (llama.cpp and ggml: MIT, "The ggml authors") | CPU, CUDA, ROCm/HIP, Vulkan, Metal, OpenCL, WebGPU, MKL, by cargo feature; `dynamic-backends` loads them at run time | cmake, a C++ compiler, libclang (bindgen), the `cmake`/`cc`/`bindgen` build-dependency crates; a GPU feature also its SDK (CUDA toolkit, ROCm, **Vulkan headers**, Xcode) | **used by `cggf`** |
+| **`llama-cpp-2`** (utilityai; git commit fb453e2, 0.1.162 in the making) over `llama-cpp-sys-2`, which vendors llama.cpp | MIT OR Apache-2.0 (llama.cpp and ggml: MIT, "The ggml authors") | CPU, CUDA, ROCm/HIP, Vulkan, Metal, OpenCL, WebGPU, MKL, by cargo feature; `dynamic-backends` loads them at run time | cmake, a C++ compiler, libclang (bindgen), the `cmake`/`cc`/`bindgen` build-dependency crates; a GPU feature also its SDK (CUDA toolkit, ROCm, **Vulkan headers**, Xcode) | **used by `cggf`** |
 | `candle-core` 0.11.1 + `candle-transformers` 0.11.1 (Hugging Face) | MIT OR Apache-2.0 | pure-Rust CPU; CUDA and Metal by feature | Rust only for the CPU | reads GGUF (`quantized::gguf_file`), but every architecture is its own Rust module (`quantized_llama`, `quantized_qwen3`, `quantized_gemma3`, ... about twenty); there is no "run any GGUF". Not generic, so not a chws back end. Good for a library that wants one fixed family without C++ |
 | `mistralrs` 0.8.1 | MIT | via candle | heavy | an inference engine (server, chat), not a session library |
 | `gguf` 0.1.2 | MIT | parsing only | Rust only | no runtime; last release 2023 |
