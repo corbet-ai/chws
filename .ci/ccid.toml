@@ -15,10 +15,13 @@ commands = [["cargo", "deny", "--locked", "check", "advisories"]]
 [render]
 render_schema = 2
 
+# Since 2026-12-23 no push and no pull request starts these checks: they compute with llama.cpp on the runner, and the
+# machine behind the runners stops while such a program runs; the cause is not known yet. Start them by hand only
+# elsewhere. Before: verify had events ["push", "manual"], verify-pr ["pull_request"]. Put both back once the cause is found.
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-events = ["push", "manual"]
+events = ["manual"]
 checks = ["verify", "advisories"]
 workflow = "ci"
 command = ["bash", ".ci/run-cached.sh"]
@@ -26,7 +29,7 @@ command = ["bash", ".ci/run-cached.sh"]
 [jobs.verify-pr]
 scheduler = "forgejo"
 runs_on = "linux"
-events = ["pull_request"]
+events = ["manual"]
 checks = ["verify", "advisories"]
 workflow = "pr"
 command = ["bash", ".ci/run-cached.sh"]
